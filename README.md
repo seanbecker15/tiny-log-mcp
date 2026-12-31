@@ -18,6 +18,13 @@ console output.
     (repeated ×36, through #4849)
 ```
 
+You see the same logs in the viewer. The green edge marks what the agent has read.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seanbecker15/tiny-log-mcp/main/docs/images/viewer-dark.png">
+  <img alt="The log viewer: a database error with its stack, the warnings before it, and a strip of the whole log on the right" src="https://raw.githubusercontent.com/seanbecker15/tiny-log-mcp/main/docs/images/viewer-light.png">
+</picture>
+
 Logs stay in memory on your machine. There are no runtime dependencies.
 
 ## Install
