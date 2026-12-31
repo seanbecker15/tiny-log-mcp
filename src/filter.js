@@ -1,4 +1,4 @@
-import { withDeadline } from "./deadline.js";
+import { isDeadlineError, withDeadline } from "./deadline.js";
 import { LEVELS, levelNamed, levelRank } from "./levels.js";
 import { errorMessage } from "./util.js";
 
@@ -7,8 +7,10 @@ export const MAX_LIMIT = 1000;
 
 /** Testing one arriving entry may not hold up the app that sent it. */
 const LIVE_MATCH_MS = 50;
-/** Shorter text cannot make a pattern slow enough to matter. */
-const LONG_TEXT = 2000;
+/** Nor may many entries together: the most one watcher's patterns may take of any second. */
+const LIVE_BUDGET_MS = 250;
+/** Only repeats and groups can make a pattern slow. Plain words skip the deadline, which costs more than they do. */
+const CAN_BE_SLOW = /[*+?{(]/;
 
 /** The filter vocabulary shared by the HTTP API, `/stream` and the MCP tools. */
 export const FILTER_KEYS = [
@@ -24,6 +26,14 @@ export const FILTER_KEYS = [
 
 /** Thrown when a caller supplies an unusable parameter. The message is written for the caller. */
 export class FilterError extends Error {}
+
+export class SlowPatternError extends FilterError {
+  constructor() {
+    super(
+      "the patterns took too long on these logs. Avoid joining words with .* and narrow the read with source, level_min or after.",
+    );
+  }
+}
 
 /**
  * @typedef {object} Filter
@@ -103,24 +113,44 @@ export function matches(entry, filter) {
 }
 
 /**
- * Judges an entry as it arrives. One that takes too long to test counts as a
- * match: showing it is better than hiding it.
+ * Judges entries as they arrive, for one watcher. An entry that takes too long
+ * to test counts as a match: showing it is better than hiding it. Patterns that
+ * keep being slow throw a `SlowPatternError`, which should end the watch.
  *
- * @param {import('./store.js').Entry} entry
  * @param {Filter} filter
- * @returns {{matched: boolean, ended: boolean}} `ended` when it is the `until` match
+ * @returns {(entry: import('./store.js').Entry) => {matched: boolean, ended: boolean}} `ended` for the `until` match
  */
-export function judge(entry, filter) {
-  const run = () => {
-    const matched = matches(entry, filter);
-    return { matched, ended: matched && endsRead(entry, filter) };
+export function createJudge(filter) {
+  const { source, include, exclude, until } = filter;
+  const quick = [source, include, exclude, until].every((p) => !p || !CAN_BE_SLOW.test(p.source));
+  let since = 0;
+  let spent = 0;
+  return (entry) => {
+    const run = () => {
+      const matched = matches(entry, filter);
+      return { matched, ended: matched && endsRead(entry, filter) };
+    };
+    if (quick) return run();
+    const now = performance.now();
+    if (now - since > 1000) {
+      since = now;
+      spent = 0;
+    }
+    if (spent > LIVE_BUDGET_MS) throw new SlowPatternError();
+    try {
+      return withDeadline(LIVE_MATCH_MS, () => {
+        // Timed in here, so that a burst of quick tests is not charged for the deadline itself.
+        const started = performance.now();
+        const verdict = run();
+        spent += performance.now() - started;
+        return verdict;
+      });
+    } catch (err) {
+      if (!isDeadlineError(err)) throw err;
+      spent += LIVE_MATCH_MS;
+      return { matched: true, ended: false };
+    }
   };
-  if (entry.text.length < LONG_TEXT && !entry.meta) return run();
-  try {
-    return withDeadline(LIVE_MATCH_MS, run);
-  } catch {
-    return { matched: true, ended: false };
-  }
 }
 
 /** @param {import('./store.js').Entry} entry @param {Filter} filter @returns {boolean} */

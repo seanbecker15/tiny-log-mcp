@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import net from "node:net";
 import { after, afterEach, before, test } from "node:test";
 import { startServer } from "../src/server.js";
@@ -211,4 +212,29 @@ test("runTail blames the right thing", async () => {
     /max_chars/,
   );
   await assert.rejects(runTail({ url: "http://", output }), /not a listener URL/);
+});
+
+test("a ping larger than the protocol allows ends the connection", async () => {
+  const socket = net.connect(listener.port, "127.0.0.1");
+  socket.write(
+    "GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+  );
+  await once(socket, "data");
+  // Masked with zeros: 0x89 is a ping, 126 says that a 16-bit length follows.
+  socket.write(
+    Buffer.concat([Buffer.from([0x89, 0x80 | 126, 0, 200, 0, 0, 0, 0]), Buffer.alloc(200)]),
+  );
+  const [reply] = await within(2000, once(socket, "data"), "the close frame");
+  assert.deepEqual([...reply], [0x88, 2, 1002 >> 8, 1002 & 0xff]);
+  await within(2000, once(socket, "close"), "closing");
+});
+
+test("a watch whose pattern keeps being slow ends and says why", async () => {
+  const pending = collect({ include: "(\\w+\\s?)+:" }, 100);
+  await observers(listener.activity, "streams", 1);
+  for (let i = 0; i < 20; i++) store.add({ text: "a".repeat(61) });
+  const { code, reason } = await pending;
+  assert.equal(code, 1008);
+  assert.match(reason, /patterns took too long/);
 });

@@ -15,7 +15,7 @@ console output.
         at Service.load (src/service.ts:88:14)
     meta: {"reqId":"r1"}
 #4813 12:04:31.221 WARN  web fetch /api/items 500
-    (repeated ×36, through #4849)
+(repeated ×36, through #4849)
 ```
 
 You see the same logs in the viewer. The green edge marks what the agent has read.

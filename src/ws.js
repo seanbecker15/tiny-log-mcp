@@ -5,7 +5,9 @@ const OP_TEXT = 0x1;
 const OP_CLOSE = 0x8;
 const OP_PING = 0x9;
 const OP_PONG = 0xa;
-/** Clients only send close and ping, whose payloads the protocol caps at 125 bytes. */
+/** The protocol's cap on what a close, ping or pong may carry. */
+const MAX_CONTROL_BYTES = 125;
+/** Clients only send those three, so more than this waiting to be read is not a WebSocket client. */
 const MAX_INBOUND_BYTES = 64 * 1024;
 
 /**
@@ -55,17 +57,19 @@ export function acceptWebSocket(req, socket, head, maxBacklog) {
     for (const fn of closeListeners) fn();
     closeListeners.clear();
   };
-  /** @param {string} text */
-  const send = (text) => {
+  /** @param {number} opcode @param {Buffer} payload */
+  const write = (opcode, payload) => {
     if (closed) return;
-    socket.write(frame(OP_TEXT, Buffer.from(text, "utf8")));
+    socket.write(frame(opcode, payload));
     if (socket.writableLength > maxBacklog) socket.destroy();
   };
+  /** @param {string} text */
+  const send = (text) => write(OP_TEXT, Buffer.from(text, "utf8"));
   const close = (code = 1000, reason = "") => {
     if (closed) return;
     const payload = Buffer.concat([
       Buffer.from([code >> 8, code & 0xff]),
-      Buffer.from(reason, "utf8"),
+      Buffer.from(reason, "utf8").subarray(0, MAX_CONTROL_BYTES - 2),
     ]);
     socket.write(frame(OP_CLOSE, payload));
     socket.end();
@@ -79,7 +83,9 @@ export function acceptWebSocket(req, socket, head, maxBacklog) {
       if (!parsed) break;
       buffer = buffer.subarray(parsed.length);
       if (parsed.opcode === OP_CLOSE) return close(1000);
-      if (parsed.opcode === OP_PING) socket.write(frame(OP_PONG, parsed.payload));
+      if (parsed.opcode >= OP_CLOSE && parsed.payload.length > MAX_CONTROL_BYTES)
+        return close(1002);
+      if (parsed.opcode === OP_PING) write(OP_PONG, parsed.payload);
       // Data frames from the client are ignored: the stream is one-way.
     }
     if (buffer.length > MAX_INBOUND_BYTES) socket.destroy();

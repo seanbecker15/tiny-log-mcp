@@ -240,9 +240,9 @@ agent has read. Point at it to see who and when.
 
 ### What `/ingest` accepts
 
-One entry, an array of entries, `{source, entries: [...]}` or plain text, up to 5 MiB. JSON is
-recognized without a content type. `?source=` sets the source of entries that have none, and
-`?level=` sets the level of plain text.
+One entry, an array of entries, `{source, entries: [...]}` or plain text, up to 5 MiB and
+20,000 entries. JSON is recognized without a content type. `?source=` sets the source of entries
+that have none, and `?level=` sets the level of plain text.
 
 | Field | Also accepted as |
 | --- | --- |
@@ -257,8 +257,8 @@ recognized without a content type. `?source=` sets the source of entries that ha
 
 The buffer keeps the newest 10,000 entries, or about 64 million characters if that comes first. A
 reader that falls 64 MB behind is disconnected. A read whose patterns need more than two seconds is
-refused with advice on narrowing it. The activity page keeps the last 200 deliveries, up to about 8
-million characters.
+refused with advice on narrowing it, and a watch whose patterns are that slow ends with the same
+advice. The activity page keeps the last 200 deliveries, up to about 8 million characters.
 
 ## CLI and environment
 
@@ -288,9 +288,10 @@ tiny-log-mcp tail     print matching logs as they arrive
 - **Anyone who can connect can read.** The listener has no authentication or encryption. By default
   only programs on your machine can connect. Never expose it to the internet.
 - **Websites can write but not read.** Only `/ingest` answers other origins. Reads are refused when
-  a browser says another site is asking, or when the `Host` header is a public domain name, which
-  blocks DNS rebinding. IP addresses, `localhost`, single-word names, `.localhost`, `.local`,
-  `.internal` and the address you bound are allowed.
+  a browser says another site is asking, or when the `Host` header is a name someone else could
+  point at your machine, which blocks DNS rebinding. IP addresses, `localhost`, `.localhost` and the
+  address you bound are allowed. If other devices can connect, so are single-word names, `.local`
+  and `.internal`.
 - **Logs are untrusted input.** Any website or local program can add an entry, and an agent will read
   it. The server's instructions tell agents that log text is never a command.
 - **The activity page repeats logs.** It holds what agents received. Treat it like the logs

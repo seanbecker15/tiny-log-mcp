@@ -1,4 +1,4 @@
-import { DEFAULT_HOST, DEFAULT_PORT, isWildcard, lanAddresses } from "./server.js";
+import { DEFAULT_HOST, DEFAULT_PORT, lanAddresses } from "./server.js";
 
 /** @typedef {import("./server.js").Listener} Listener */
 
@@ -40,7 +40,7 @@ function command(url, args) {
  * @param {"nobody" | "tiny-log" | "other"} portOwner who holds the port that was asked for
  * @returns {string}
  */
-export function describeListener({ url, host, port, requestedPort }, cursor, portOwner) {
+export function describeListener({ url, wildcard, port, requestedPort }, cursor, portOwner) {
   const stream = `${url.replace(/^http/, "ws")}/stream`;
   const lines = [
     `tiny-log-mcp is listening at ${url} (cursor ${cursor}; pass after=${cursor} to read only what arrives from now).`,
@@ -55,7 +55,7 @@ export function describeListener({ url, host, port, requestedPort }, cursor, por
       `Port ${requestedPort} was busy, so this listener uses ${port}. Point anything wired to ${requestedPort} at the URL above.`,
     );
   }
-  if (isWildcard(host)) {
+  if (wildcard) {
     const lan = lanAddresses().map((ip) => `http://${ip}:${port}`);
     if (lan.length > 0) lines.push(`Reachable from other devices at: ${lan.join("  ")}`);
   }

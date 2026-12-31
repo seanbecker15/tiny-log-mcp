@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { parseFilter } from "../src/filter.js";
 import { createStore } from "../src/store.js";
@@ -114,6 +115,31 @@ test("add accepts epoch seconds, milliseconds and nanoseconds", () => {
   for (const ts of [1767225600, 1767225600.0, "1767225600", 1767225600000, 1767225600000000000]) {
     assert.equal(store.add({ text: "x", ts }).ts, "2026-01-01T00:00:00.000Z", String(ts));
   }
+});
+
+test("an infinite timestamp cannot hang the process", () => {
+  const store = createStore();
+  for (const ts of [Number.POSITIVE_INFINITY, "Infinity", "1e999", 1e300]) {
+    assert.match(store.add({ text: "x", ts }).ts, /^\d{4}-/);
+  }
+});
+
+test("a huge source does not stay in memory", () => {
+  // Kept whole, these take 240 MB and the process dies.
+  const script = `
+    import { createStore } from ${JSON.stringify(import.meta.resolve("../src/store.js"))};
+    const store = createStore();
+    for (let i = 0; i < 60; i++) store.add({ text: "x", source: i + "s".repeat(4_000_000) });
+    console.log(store.size);`;
+  const args = ["--max-old-space-size=100", "--input-type=module", "-e", script];
+  assert.equal(execFileSync(process.execPath, args, { encoding: "utf8" }).trim(), "60");
+});
+
+test("metadata counts for what it takes in memory, not only for its JSON", () => {
+  const store = createStore();
+  const list = Array.from({ length: 500_000 }, () => ({}));
+  for (let i = 0; i < 10; i++) store.add({ text: `${i}`, meta: { list } });
+  assert.ok(store.size < 6, `${store.size} entries kept`);
 });
 
 test("add keeps hostile fields from breaking later reads", () => {
@@ -234,6 +260,29 @@ test("a pattern that would hang the process ends the read, a wait and a watch", 
   assert.throws(() => store.read(slow), /patterns took too long/);
   assert.ok(Date.now() - startedAt < 8000);
   assert.equal(store.read(all({ source: "api", include: "error.*timeout" })).entries.length, 0);
+});
+
+test("a pattern that is slow on short lines cannot stall the sender", async () => {
+  for (const [include, text, count] of [
+    ["(\\w+\\s?)+:", "a".repeat(61), 50],
+    ["error.*failed.*timeout", "error failed ".repeat(153), 300],
+  ]) {
+    const store = createStore();
+    const waiting = store.wait(all({ include, until: `${include}never` }), 60_000);
+    const refused = assert.rejects(waiting, /patterns took too long/);
+    const startedAt = Date.now();
+    for (let i = 0; i < count; i++) store.add({ text });
+    assert.ok(Date.now() - startedAt < 2000, include);
+    await refused;
+  }
+});
+
+test("a burst of quick lines does not end a watch", async () => {
+  const store = createStore();
+  const waiting = store.wait(all({ include: "order.*failed" }), 60_000);
+  for (let i = 0; i < 5000; i++) store.add({ text: `GET /api/items/${i} 200` });
+  store.add({ text: "order 7 failed" });
+  assert.equal((await waiting).entries.length, 1);
 });
 
 test("a full buffer takes new entries quickly", () => {

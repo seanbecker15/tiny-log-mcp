@@ -1,7 +1,14 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import pkg from "../package.json" with { type: "json" };
 import { createActivity, seqRanges } from "./activity.js";
-import { DEFAULT_LIMIT, MAX_LIMIT, nonNegativeInt, parseFilter, rejectUnknown } from "./filter.js";
+import {
+  DEFAULT_LIMIT,
+  FilterError,
+  MAX_LIMIT,
+  nonNegativeInt,
+  parseFilter,
+  rejectUnknown,
+} from "./filter.js";
 import { DEFAULT_MAX_CHARS, formatEntries, formatHeader } from "./format.js";
 import { INVALID_PARAMS, RpcError, serveStdio } from "./jsonrpc.js";
 import { LEVELS } from "./levels.js";
@@ -384,7 +391,11 @@ function checkArgs({ inputSchema: { properties } }, args) {
   /** @type {Record<string, any>} */
   const checked = { ...args };
   for (const [name, { type }] of Object.entries(properties)) {
-    if (type === "integer") checked[name] = integerOrMissing(args[name], name);
+    const value = args[name] ?? undefined;
+    if (type === "integer") checked[name] = integerOrMissing(value, name);
+    else if (value !== undefined && typeof value !== "string") {
+      throw new FilterError(`${name} must be a string`);
+    }
   }
   return checked;
 }
