@@ -88,7 +88,7 @@ test("2026-07-28: requests need no handshake and results carry the new fields", 
     resultType: "complete",
     _meta: { "io.modelcontextprotocol/serverInfo": { name: pkg.name, version: pkg.version } },
   };
-  const cacheable = { ...common, ttlMs: 3_600_000, cacheScope: "public" };
+  const cacheable = { ...common, ttlMs: 300_000, cacheScope: "public" };
   const handshake = await mine.handlers.initialize(
     { clientInfo: { name: "handshake-client" } },
     { signal: never },

@@ -26,9 +26,9 @@ const HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 const STATELESS_VERSIONS = ["2026-07-28"];
 /** Methods the stateless versions removed. */
 const HANDSHAKE_METHODS = ["initialize", "ping"];
-/** Results that must say how long they stay fresh. Ours are fixed while the process runs. */
+/** Results that must say how long they stay fresh. Ours only change with an upgrade, which should show soon. */
 const CACHEABLE_METHODS = ["server/discover", "tools/list"];
-const CACHE_HINTS = { ttlMs: 3_600_000, cacheScope: "public" };
+const CACHE_HINTS = { ttlMs: 300_000, cacheScope: "public" };
 const META = {
   protocolVersion: "io.modelcontextprotocol/protocolVersion",
   clientCapabilities: "io.modelcontextprotocol/clientCapabilities",
