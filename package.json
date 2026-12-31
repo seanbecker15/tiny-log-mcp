@@ -37,6 +37,10 @@
     "devtools",
     "console"
   ],
+  "author": {
+    "name": "Sean Becker",
+    "url": "https://seanbecker.me"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/seanbecker15/tiny-log-mcp.git"

@@ -146,6 +146,11 @@ Tool-surface changes must update the table above, the technical reference and `t
 Prompt changes should preserve the established Claude Monitor workflow. See
 [`AGENTS.md`](AGENTS.md) for code layout, invariants and release behavior.
 
+## Author
+
+Built by [Sean Becker](https://seanbecker.me). For a worked example, read
+[Giving Coding Agents Runtime Evidence](https://seanbecker.me/blog/giving-agents-runtime-evidence).
+
 ## License
 
 MIT
