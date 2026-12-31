@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import os from "node:os";
 import { createInterface } from "node:readline";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import pkg from "../package.json" with { type: "json" };
 import { createActivity } from "../src/activity.js";
 import { createHandlers, createTools } from "../src/mcp.js";
-import { describeListener } from "../src/prompts.js";
+import { describeListener, describeWiring } from "../src/prompts.js";
 import { createStore } from "../src/store.js";
 import { ingest, observers, within } from "./helpers.js";
 
@@ -208,6 +210,38 @@ test("hint logs=native and logs=none inject client.js", async () => {
     /log with console\.\* as usual[\s\S]*client\.js/,
   );
   assert.match(await text("hint", { logs: "none" }), /barely logs — add logs[\s\S]*client\.js/);
+});
+
+test("hint gives an address other devices can reach once the listener is open to them", async (t) => {
+  const ipv4 = (address, internal = false) => ({ address, internal, family: "IPv4" });
+  const interfaces = t.mock.method(os, "networkInterfaces", () => ({
+    lo: [ipv4("127.0.0.1", true)],
+    en0: [ipv4("192.168.1.20")],
+    utun0: [ipv4("10.8.0.2")],
+  }));
+  syncBuiltinESMExports();
+  t.after(() => {
+    interfaces.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const open = { ...(await toolset.ensureListener()), wildcard: true, port: 7710 };
+  open.url = "http://localhost:7710";
+
+  assert.match(describeWiring(open, "wrapper"), /fetch\("http:\/\/192\.168\.1\.20:7710\/ingest"/);
+  for (const logs of ["native", "none"]) {
+    const out = describeWiring(open, logs);
+    assert.equal(out.match(/http:\/\/192\.168\.1\.20:7710\/client\.js/g)?.length, 2);
+    assert.doesNotMatch(out, /localhost:7710\/client\.js/);
+    assert.match(out, /cannot reach it, try http:\/\/10\.8\.0\.2:7710\./);
+  }
+  const bare = describeWiring(open, undefined);
+  assert.match(bare, /POST http:\/\/192\.168\.1\.20:7710\/ingest/);
+  assert.doesNotMatch(bare, /--url/, "a pipe on this machine keeps the default address");
+
+  interfaces.mock.mockImplementation(() => ({}));
+  syncBuiltinESMExports();
+  assert.match(describeWiring(open, "native"), /no network address was found/);
+  assert.doesNotMatch(await text("hint", { logs: "native" }), /Address:/);
 });
 
 test("a long entry can be re-read whole by following its own hint", async () => {

@@ -225,8 +225,8 @@ curl "http://127.0.0.1:7710/ingest?source=worker&level=warn" -d "queue is full"
 ### Another device on the same network
 
 The listener is local-only by default. To test from a phone, call `listen({host: "0.0.0.0"})` or set
-`TINY_LOG_HOST=0.0.0.0`. The response lists the addresses to use. Until you switch back, anyone on
-that network can read, write and clear the logs.
+`TINY_LOG_HOST=0.0.0.0`. The response lists the addresses to use, and the snippets from `hint` use
+the first one. Until you switch back, anyone on that network can read, write and clear the logs.
 
 ## Log viewer
 

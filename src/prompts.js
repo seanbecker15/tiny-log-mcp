@@ -33,6 +33,11 @@ function command(url, args) {
   return `npx -y tiny-log-mcp ${args}${isDefault ? "" : ` --url ${url}`}`;
 }
 
+/** Where other devices reach a listener on every interface. @param {number} port */
+function lanUrls(port) {
+  return lanAddresses().map((ip) => `http://${ip}:${port}`);
+}
+
 /**
  * What `listen` returns: where the listener is and how to read from it.
  * @param {Listener} listener
@@ -55,10 +60,8 @@ export function describeListener({ url, wildcard, port, requestedPort }, cursor,
       `Port ${requestedPort} was busy, so this listener uses ${port}. Point anything wired to ${requestedPort} at the URL above.`,
     );
   }
-  if (wildcard) {
-    const lan = lanAddresses().map((ip) => `http://${ip}:${port}`);
-    if (lan.length > 0) lines.push(`Reachable from other devices at: ${lan.join("  ")}`);
-  }
+  const lan = wildcard ? lanUrls(port) : [];
+  if (lan.length > 0) lines.push(`Reachable from other devices at: ${lan.join("  ")}`);
   lines.push(
     "",
     `Wiring a web app: call hint — it asks which log implementation the app has and returns the recipe. A terminal process just pipes: <dev command> 2>&1 | ${command(url, "pipe --source api")}`,
@@ -74,21 +77,43 @@ export function describeListener({ url, wildcard, port, requestedPort }, cursor,
 
 /**
  * What `hint` returns: the recipe for a known log implementation, or the
- * question that settles which one it is.
- * @param {string} url
+ * question that settles which one it is. On another device `localhost` is that
+ * device, so an app gets a network address when the listener is open to one.
+ * @param {Listener} listener
  * @param {string | undefined} logs
  * @returns {string}
  */
-export function describeWiring(url, logs) {
-  if (logs && LOG_IMPLEMENTATIONS.includes(logs)) return recipe(url, logs).join("\n");
+export function describeWiring({ url, wildcard, port }, logs) {
+  const lan = wildcard ? lanUrls(port) : [];
+  const [appUrl = url, ...others] = lan;
+  if (logs && LOG_IMPLEMENTATIONS.includes(logs)) {
+    const lines = recipe(appUrl, logs);
+    if (wildcard) lines.push("", addressNote(url, appUrl, others));
+    return lines.join("\n");
+  }
   return [
     ...(logs ? [`"${logs}" is not a log implementation.`] : []),
     "Tell me the web app's log implementation and I'll return the exact recipe. Grep the codebase before answering (`logger.`, `createLogger`, `getLogger`, `class Logger`) — do not guess:",
     "  logs=wrapper  a shared logger module/class exists (even if it wraps console or its level is flag-controlled — that still counts as wrapper)",
     "  logs=native   the code logs straight with console.*, no wrapper anywhere",
     "  logs=none     the code barely logs at all",
-    `Not a web app? A backend/terminal process needs no recipe: <dev command> 2>&1 | ${command(url, "pipe --source api")}. Anything else can POST ${url}/ingest.`,
+    `Not a web app? A backend/terminal process needs no recipe: <dev command> 2>&1 | ${command(url, "pipe --source api")}. Anything else can POST ${appUrl}/ingest.`,
   ].join("\n");
+}
+
+/**
+ * Which address the snippets use on a listener open to the network, and when to change it.
+ * @param {string} url
+ * @param {string} appUrl
+ * @param {string[]} others
+ */
+function addressNote(url, appUrl, others) {
+  if (appUrl === url) {
+    return `Address: no network address was found, so the snippets use ${url}, which works only on this machine. For another device, replace localhost with this machine's IP address.`;
+  }
+  const alternatives =
+    others.length > 0 ? ` If the device cannot reach it, try ${others.join(" or ")}.` : "";
+  return `Address: the snippets use ${appUrl} so an app on another device can reach this machine.${alternatives} An app that runs only on this machine can use ${url}. The network address can change, so check it with listen before reusing a saved setup.`;
 }
 
 /**
