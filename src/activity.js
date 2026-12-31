@@ -13,23 +13,25 @@ const MAX_TRANSCRIPT_CHARS = 8 * 1024 * 1024;
  * @property {string} text
  * @property {SeqRange[]} seqs the entries in `text`
  * @property {boolean} error
+ * @property {boolean} [erased] the text went with the logs; who read and when stays
  */
 
 /** @typedef {[first: number, last: number]} SeqRange */
 
 /** @typedef {"stream" | "wait" | "viewer"} ActivityConnectionKind */
-/** @typedef {(event: "presence" | "delivery" | "clear", payload: any) => void} ActivitySubscriber */
+/** @typedef {(event: "presence" | "delivery" | "clear" | "erase", payload: any) => void} ActivitySubscriber */
 /** @typedef {ReturnType<typeof createActivity>} Activity */
 
 /**
- * The entries of one read, with neighbors joined into ranges.
+ * The logs of one read, with neighbors joined into ranges. Markers are not logs.
  * @param {import("./store.js").Entry[]} entries
  * @returns {SeqRange[]}
  */
 export function seqRanges(entries) {
   /** @type {SeqRange[]} */
   const ranges = [];
-  for (const { seq } of entries) {
+  for (const { seq, marker } of entries) {
+    if (marker) continue;
     const last = ranges.at(-1);
     if (last && last[1] === seq - 1) last[1] = seq;
     else ranges.push([seq, seq]);
@@ -39,8 +41,8 @@ export function seqRanges(entries) {
 
 /**
  * Tracks active observers and a bounded, in-memory transcript of what log
- * payloads were delivered to agents. This is deliberately separate from the
- * log store: clearing application logs does not rewrite the observation trail.
+ * payloads were delivered to agents. Erasing the logs takes the copies in here
+ * too, and leaves who read which entries and when.
  */
 export function createActivity({ capacity = DEFAULT_ACTIVITY_CAPACITY } = {}) {
   /** @type {ActivityDelivery[]} */
@@ -49,6 +51,10 @@ export function createActivity({ capacity = DEFAULT_ACTIVITY_CAPACITY } = {}) {
   let deliveryId = 0;
   let clientId = 0;
   const counts = { stream: 0, wait: 0, viewer: 0 };
+  /** The newest log each reader was given. Outlives the transcript, so an erase can name them all. */
+  /** @type {Map<string, number>} */
+  const readers = new Map();
+  let erases = 0;
   /** @type {Set<ActivitySubscriber>} */
   const subscribers = new Set();
 
@@ -59,7 +65,7 @@ export function createActivity({ capacity = DEFAULT_ACTIVITY_CAPACITY } = {}) {
     viewers: counts.viewer,
   });
 
-  /** @param {"presence" | "delivery" | "clear"} event @param {unknown} payload */
+  /** @param {"presence" | "delivery" | "clear" | "erase"} event @param {unknown} payload */
   const publish = (event, payload) => {
     for (const notify of subscribers) notify(event, payload);
   };
@@ -108,6 +114,21 @@ export function createActivity({ capacity = DEFAULT_ACTIVITY_CAPACITY } = {}) {
     return { cleared };
   }
 
+  /** Notes who was given which logs, at the moment they were read. */
+  /** @param {string} reader @param {SeqRange[]} seqs */
+  function noteRead(reader, seqs) {
+    const last = seqs.at(-1)?.[1];
+    if (last) readers.set(reader, Math.max(last, readers.get(reader) ?? 0));
+  }
+
+  /** Removes what was delivered, and the arguments, which can quote it. */
+  function erase() {
+    erases++;
+    deliveries = deliveries.map((delivery) => ({ ...delivery, args: {}, text: "", erased: true }));
+    totalChars = 0;
+    publish("erase", deliveries.slice());
+  }
+
   /** @param {ActivitySubscriber} notify */
   function subscribe(notify) {
     subscribers.add(notify);
@@ -118,8 +139,29 @@ export function createActivity({ capacity = DEFAULT_ACTIVITY_CAPACITY } = {}) {
     open,
     deliver,
     clear,
+    erase,
+    noteRead,
+    /** Who was given any log from `seq` on. @param {number} seq */
+    readersSince: (seq) => [...readers].filter(([, last]) => last >= seq).map(([name]) => name),
+    /** Goes up with each erase, so what was asked before one can be told from what came after. */
+    get erases() {
+      return erases;
+    },
     subscribe,
     snapshot,
     recent: () => deliveries.slice(),
   };
+}
+
+/**
+ * Erases the logs and the copies of them in the transcript. The transcript goes
+ * first: a watcher is sent the marker that follows, and that is worth keeping.
+ * @param {import("./store.js").Store} store
+ * @param {Activity} activity
+ * @param {string} by
+ */
+export function eraseLogs(store, activity, by) {
+  const readers = activity.readersSince(store.oldest);
+  activity.erase();
+  return { ...store.erase(by), readers };
 }

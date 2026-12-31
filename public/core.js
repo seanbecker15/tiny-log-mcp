@@ -28,7 +28,7 @@ export function core(strip, onSeek) {
   const canvas = strip.querySelector("canvas");
   const thumb = strip.querySelector("i");
   const context = canvas.getContext("2d");
-  /** @type {{rank: number, size: number, shown: boolean, readBy: string}[]} */
+  /** @type {{rank: number, size: number, shown: boolean, readBy: string, isMarker: boolean}[]} */
   let rows = [];
   let grain = MAX_GRAIN;
   let thumbTop = 0;
@@ -40,9 +40,8 @@ export function core(strip, onSeek) {
   function draw(nextRows = rows) {
     rows = nextRows;
     const style = getComputedStyle(strip);
-    const [plain, warn, error, read] = ["--grain", "--warn", "--error", "--read"].map((name) =>
-      style.getPropertyValue(name),
-    );
+    const color = (name) => style.getPropertyValue(name);
+    const [plain, warn, error] = ["--grain", "--warn", "--error"].map(color);
     const colors = [plain, plain, plain, warn, error, error];
     const { clientWidth: width, clientHeight: height } = strip;
     const scale = window.devicePixelRatio;
@@ -53,8 +52,13 @@ export function core(strip, onSeek) {
 
     // Several rows can share a pixel: the most severe one that passes the filter wins it.
     const lines = new Map();
-    for (const [index, { rank, size, shown, readBy }] of rows.entries()) {
+    const markers = [];
+    for (const [index, { rank, size, shown, readBy, isMarker }] of rows.entries()) {
       const y = grain < 1 ? Math.floor(index * grain) : index * grain;
+      if (isMarker) {
+        markers.push(y);
+        continue;
+      }
       const weight = rank + (shown ? LEVELS : 0);
       const line = lines.get(y) ?? { weight: -1, size: 0, read: false };
       if (weight > line.weight) Object.assign(line, { weight, size });
@@ -65,13 +69,17 @@ export function core(strip, onSeek) {
     for (const [y, { weight, size, read: isRead }] of lines) {
       const rank = weight % LEVELS;
       context.globalAlpha = 1;
-      context.fillStyle = read;
+      context.fillStyle = color("--read");
       if (isRead) context.fillRect(0, y, READ_LANE, Math.max(1, grain));
       context.globalAlpha = weight < LEVELS ? 0.22 : 1;
       context.fillStyle = colors[rank];
       const thickness = Math.max(rank < WARN ? 1 : 2, grain - 1);
       context.fillRect(lane, y, (width - lane) * length(rank, size), thickness);
     }
+    // Last, so no line covers where a test starts.
+    context.globalAlpha = 1;
+    context.fillStyle = color("--ink");
+    for (const y of markers) context.fillRect(0, y, width, 1);
   }
 
   /** The error closest to `index` if one is within reach, otherwise `index`. */

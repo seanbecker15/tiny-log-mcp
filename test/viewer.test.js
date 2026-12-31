@@ -82,6 +82,7 @@ class Node extends EventTarget {
   }
   setPointerCapture() {}
   scrollIntoView() {}
+  focus() {}
   getBoundingClientRect() {
     return { top: 0, bottom: 0, left: 0, right: 0 };
   }
@@ -94,8 +95,13 @@ const $ = {};
 for (const id of ["log", "filter", "matches", "source", "empty", "show-all", "core", "newest"]) {
   $[id] = new Node("div");
 }
-for (const id of ["clear", "command", "connection", "presence"]) $[id] = new Node("div");
-$.clear.append(new Node("span"));
+for (const id of ["command", "connection", "presence", "new-test", "earlier", "more"]) {
+  $[id] = new Node("div");
+}
+for (const id of ["actions", "erase", "confirm", "erase-what", "erase-no", "erase-yes"]) {
+  $[id] = new Node("div");
+}
+$.actions.hidden = true;
 $.core.append(new Node("canvas"), new Node("i"));
 const levels = Array.from({ length: 6 }, (_, i) =>
   Object.assign(new Node("input"), { checked: i === 0 }),
@@ -157,13 +163,13 @@ const click = (target) => {
 };
 const pinned = () => $.log.children.filter((item) => item.attributes["aria-current"]);
 
-test("clearing while a line is pinned returns to live, with no arrow and no hash", async () => {
+test("erasing while a line is pinned returns to live, with no arrow and no hash", async () => {
   replay([entry(1, "a"), entry(2, "b")]);
   click($.log.children[0].querySelector(".time"));
   assert.equal(location.hash, "#1");
   assert.equal($.newest.hidden, false);
 
-  send("clear", {});
+  send("erase", {});
   assert.equal(location.hash, "");
   assert.equal($.newest.hidden, true);
   assert.equal($.empty.hidden, false);
@@ -191,7 +197,7 @@ test("a run that lost its start can still be pinned", async () => {
   assert.equal(row.querySelector(".repeats").textContent, "×2");
   click(row.querySelector(".time"));
   assert.equal(location.hash, "#3");
-  send("clear", {});
+  send("erase", {});
 });
 
 test("one click shows one source, another undoes it", () => {
@@ -253,4 +259,116 @@ test("folding hides nothing from a copy", () => {
   const message = visible()[0].querySelector(".message");
   assert.equal(message.classList.contains("folded"), true);
   assert.equal(message.textContent, stack);
+});
+
+const press = (id) => $[id].dispatchEvent(new Event("click"));
+
+test("New test tucks earlier lines away here, and the marker stays", async () => {
+  const requests = [];
+  globalThis.fetch = async (path, { method, body }) => {
+    requests.push([method, path, body]);
+    return { ok: true, json: async () => ({ cursor: 3 }) };
+  };
+  replay([entry(1, "a"), entry(2, "b", { level: "error" })]);
+  assert.equal($.earlier.hidden, true);
+  press("new-test");
+  send("entry", { ...entry(3, "started a new test", { marker: "the user" }), oldest: 1 });
+  send("entry", { ...entry(4, "c"), oldest: 1 });
+  await delay(SETTLED_MS);
+  assert.deepEqual(requests, [["POST", "/markers", '{"label":"started a new test"}']]);
+  assert.deepEqual(seqs(), [3, 4]);
+  assert.match(visible()[0].textContent, /You: started a new test$/);
+  assert.equal($.earlier.hidden, false);
+  assert.equal($.earlier.textContent, "Earlier: 2 lines, 1 error");
+
+  // A filter never hides a marker, and counts only the lines of this test.
+  $.filter.value = "zzz";
+  $.filter.dispatchEvent(new Event("input"));
+  await delay(SETTLED_MS);
+  assert.deepEqual(seqs(), [3]);
+  assert.equal($.matches.textContent, "0 of 1");
+  assert.equal($["show-all"].hidden, false);
+  press("show-all");
+
+  press("earlier");
+  assert.deepEqual(seqs(), [1, 2, 3, 4]);
+  press("earlier");
+  assert.deepEqual(seqs(), [3, 4]);
+
+  location.hash = "#1";
+  page.dispatchEvent(new Event("hashchange"));
+  assert.deepEqual(seqs(), [1, 2, 3, 4], "a link to a tucked line shows it");
+  assert.equal(pinned().length, 1);
+});
+
+test("an agent's marker does not touch the page", async () => {
+  send("erase", {});
+  replay([entry(5, "a"), entry(6, "after the fix", { marker: "claude-code" }), entry(7, "b")]);
+  assert.deepEqual(seqs(), [5, 6, 7]);
+  assert.match(visible()[1].textContent, /claude-code: after the fix$/);
+  assert.equal($.earlier.hidden, true);
+});
+
+test("a restarted listener starts the page over, however much it has logged since", async () => {
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ cursor: 2 }) });
+  for (const after of [[entry(1, "a")], [1, 2, 3].map((seq) => entry(seq, `new ${seq}`))]) {
+    replay([entry(1, "a"), entry(2, "started a new test", { marker: "the user" })]);
+    press("new-test");
+    await delay(0);
+    assert.deepEqual(seqs(), [2]);
+    replay(after);
+    assert.deepEqual(
+      seqs(),
+      after.map(({ seq }) => seq),
+    );
+  }
+});
+
+test("a page with only markers still says how to send logs", () => {
+  replay([entry(1, "hello", { marker: "claude-code" })]);
+  assert.equal($.empty.hidden, false);
+  send("entry", { ...entry(2, "a"), oldest: 1 });
+});
+
+test("a failed press says so and changes nothing", async () => {
+  globalThis.fetch = async () => {
+    throw new TypeError("Failed to fetch");
+  };
+  replay([entry(1, "a")]);
+  press("new-test");
+  await delay(0);
+  assert.equal($.matches.textContent, "no answer");
+  assert.deepEqual(seqs(), [1]);
+  press("more");
+  press("erase");
+  press("erase-yes");
+  await delay(0);
+  assert.equal($.actions.hidden, false);
+  assert.match($["erase-what"].textContent, /^Nothing was erased/);
+  press("more");
+});
+
+test("erasing takes two presses, and the second is not where the first was", async () => {
+  const requests = [];
+  globalThis.fetch = async (path, { method }) => {
+    requests.push([method, path]);
+    return { ok: true, json: async () => ({}) };
+  };
+  replay([entry(5, "a", { level: "error" }), entry(6, "b")], { oldest: 3 });
+  press("more");
+  assert.equal($.actions.hidden, false);
+  press("erase");
+  assert.match($["erase-what"].textContent, /^Erase 4 lines, 1 error for you and every agent\?/);
+  assert.equal($.confirm.hidden, false);
+  assert.deepEqual(requests, []);
+  press("erase-no");
+  assert.equal($.actions.hidden, true);
+
+  press("more");
+  assert.equal($.confirm.hidden, true, "it asks again");
+  press("erase");
+  press("erase-yes");
+  await delay(0);
+  assert.deepEqual(requests, [["DELETE", "/logs"]]);
+  assert.equal($.actions.hidden, true);
 });

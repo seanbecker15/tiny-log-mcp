@@ -75,7 +75,8 @@ and other languages.
 | `hint` | Returns the steps for connecting a web app, based on how it logs. |
 | `read_logs` | Reads matching logs now. |
 | `await_logs` | Waits for a matching log, or collects everything up to one. |
-| `clear_logs` | Empties the buffer. |
+| `create_marker` | Labels a point in the logs, such as a new test or a fix. Everyone reading sees it. |
+| `erase_logs` | Deletes the logs for everyone, for example after a secret leaked into them. |
 
 Agents can filter by level, source, text or position. Each read returns a cursor, so the next read
 can return only what is new. For longer tests, Claude Code's Monitor or

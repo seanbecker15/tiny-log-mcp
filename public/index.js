@@ -1,5 +1,5 @@
 import { core } from "./core.js";
-import { clearButton, clock, connect, el, fold, follow, utc } from "./page.js";
+import { clock, connect, el, fold, follow, utc } from "./page.js";
 
 const LEVELS = ["trace", "debug", "info", "warn", "error", "fatal"];
 /** Matches VIEWER_ENTRIES in src/server.js. */
@@ -10,6 +10,9 @@ const FILTER_DELAY_MS = 80;
 const DEFAULT_PORT = "7710";
 /** Longer source names wrap. They are never cut, so names that start alike stay apart. */
 const MAX_SOURCE_WIDTH = 18;
+const ERROR = LEVELS.indexOf("error");
+/** Matches THE_PERSON in src/server.js. */
+const PERSON = "the user";
 
 const list = document.getElementById("log");
 const header = document.querySelector("header");
@@ -20,6 +23,11 @@ const sourceButton = document.getElementById("source");
 const empty = document.getElementById("empty");
 const showAll = document.getElementById("show-all");
 const strip = document.getElementById("core");
+const earlier = document.getElementById("earlier");
+const more = document.getElementById("more");
+const actions = document.getElementById("actions");
+const erase = document.getElementById("erase");
+const confirmErase = document.getElementById("confirm");
 
 /**
  * @typedef {object} Row a line, or a run of identical lines
@@ -33,6 +41,7 @@ const strip = document.getElementById("core");
  * @property {boolean} shown passes the filter
  * @property {[from: number, to: number]} readSeqs the part of the run an agent has read
  * @property {string} readBy who read it last and when, or ""
+ * @property {boolean} isMarker left by a reader, not logged by the app
  * @property {HTMLElement} el
  */
 
@@ -55,6 +64,9 @@ let pattern = null;
 let minRank = 0;
 let source = "";
 let sourceWidth = 0;
+/** The marker of the last test started here. This tab alone tucks away what came before it. */
+let testStart = Number(sessionStorage.getItem("test")) || 0;
+let showsEarlier = false;
 /** Says why a link led nowhere, until the next thing the reader does. */
 let notice = "";
 
@@ -66,7 +78,39 @@ const sample = core(strip, (index, block) => {
 const highlight = window.Highlight ? new window.Highlight() : null;
 if (highlight) CSS.highlights.set("match", highlight);
 
-clearButton("/logs");
+document.getElementById("new-test").addEventListener("click", newTest);
+earlier.addEventListener("click", () => {
+  showsEarlier = !showsEarlier;
+  if (!showsEarlier && pinned?.first < testStart) pin(null);
+  refilter();
+  // Unfolded lines go above the reader, so show where they end.
+  if (showsEarlier) reveal(nearest(testStart));
+  else feed.resume();
+});
+more.addEventListener("click", () => toggleMenu(actions.hidden));
+erase.addEventListener("click", () => {
+  const what = document.getElementById("erase-what");
+  what.textContent = `Erase ${tally(rows)} for you and every agent? The copies on the Agents page go too.`;
+  erase.hidden = true;
+  confirmErase.hidden = false;
+  // Not on the button that erases, so a second Enter does no harm.
+  document.getElementById("erase-no").focus();
+});
+document.getElementById("erase-no").addEventListener("click", () => {
+  toggleMenu(false);
+  more.focus();
+});
+document.getElementById("erase-yes").addEventListener("click", async () => {
+  if (await ask("/logs", { method: "DELETE" })) {
+    toggleMenu(false);
+    more.focus();
+  } else {
+    document.getElementById("erase-what").textContent = "Nothing was erased: no answer. Try again?";
+  }
+});
+document.addEventListener("click", ({ target }) => {
+  if (!actions.hidden && !target.closest("#menu")) toggleMenu(false);
+});
 filterInput.addEventListener("input", () => {
   clearTimeout(filterTimer);
   filterTimer = setTimeout(applyFilter, FILTER_DELAY_MS);
@@ -84,6 +128,10 @@ list.addEventListener("click", (event) => {
   pin(row === pinned ? null : row);
 });
 document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !actions.hidden) {
+    toggleMenu(false);
+    more.focus();
+  }
   if (event.key === "/" && document.activeElement !== filterInput) {
     event.preventDefault();
     filterInput.select();
@@ -102,6 +150,9 @@ connect("/events", {
   replay(data) {
     reset();
     ({ oldest, entries: incoming, reads } = data);
+    // A listener that restarted counts from 1 again, so the number is past the end or not a marker.
+    const start = incoming.find(({ seq }) => seq === testStart);
+    if (testStart > (incoming.at(-1)?.seq ?? 0) || (start && !start.marker)) startAt(0);
     render();
     followLink();
   },
@@ -114,12 +165,79 @@ connect("/events", {
     reads.push(read);
     schedule();
   },
-  clear() {
+  erase() {
     pin(null);
     reset();
+    startAt(0);
     update();
   },
 });
+
+/** Marks the spot for every reader. Only this tab tucks away what came before. */
+async function newTest(event) {
+  if (event.detail > 1) return;
+  const body = JSON.stringify({ label: "started a new test" });
+  const marked = await ask("/markers", { method: "POST", body });
+  if (!marked) {
+    notice = "no answer";
+    update();
+    return;
+  }
+  startAt(marked.cursor);
+  pin(null);
+  refilter();
+  feed.resume();
+}
+
+/** The listener's answer, or null when it is gone or refuses. */
+async function ask(path, options) {
+  try {
+    const response = await fetch(path, options);
+    return response.ok ? await response.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+function startAt(seq) {
+  testStart = seq;
+  showsEarlier = false;
+  sessionStorage.setItem("test", String(seq));
+}
+
+function toggleMenu(open) {
+  actions.hidden = !open;
+  more.ariaExpanded = String(open);
+  erase.hidden = false;
+  confirmErase.hidden = true;
+}
+
+function plural(n, noun) {
+  return `${n.toLocaleString()} ${noun}${n === 1 ? "" : "s"}`;
+}
+
+/** What the app logged in these rows. Markers are not lines of its log. */
+function count(some) {
+  let lines = 0;
+  let errors = 0;
+  for (const { first, last, rank, isMarker } of some) {
+    if (isMarker) continue;
+    lines += last - first + 1;
+    if (rank >= ERROR) errors += last - first + 1;
+  }
+  return { lines, errors };
+}
+
+/** "52 lines, 1 error": rows from the oldest on, and the older lines that only the server holds. */
+function tally(some) {
+  const { lines, errors } = count(some);
+  const total = plural(lines + olderLines(), "line");
+  return errors > 0 ? `${total}, ${plural(errors, "error")}` : total;
+}
+
+function olderLines() {
+  return rows.length > 0 ? rows[0].first - oldest : 0;
+}
 
 function schedule() {
   if (renderTimer === null) renderTimer = setTimeout(render, RENDER_DELAY_MS);
@@ -185,23 +303,31 @@ function trim() {
 }
 
 function createRow(entry, meta) {
-  const { seq, ts, level, text } = entry;
+  const { seq, ts, level, text, marker } = entry;
   const row = { first: seq, last: seq, entry, since: ts, meta, rank: LEVELS.indexOf(level) };
   Object.assign(row, { size: text.length + meta.length, readSeqs: [0, -1], readBy: "" });
+  row.isMarker = marker !== undefined;
   row.shown = isVisible(row);
-  row.el = createItem(row);
+  row.el = row.isMarker ? createMarker(row) : createItem(row);
   refresh(row);
   return row;
 }
 
-function isRepeat({ entry, meta }, { level, source, text }, otherMeta) {
+function isRepeat({ entry, meta, isMarker }, { level, source, text, marker }, otherMeta) {
   return (
-    entry.text === text && entry.level === level && entry.source === source && meta === otherMeta
+    !isMarker &&
+    marker === undefined &&
+    entry.text === text &&
+    entry.level === level &&
+    entry.source === source &&
+    meta === otherMeta
   );
 }
 
 /** The pattern sees what an agent's `include` sees: the text, or the metadata. */
-function isVisible({ rank, entry, meta }) {
+function isVisible({ first, rank, entry, meta, isMarker }) {
+  if (first < testStart && !showsEarlier) return false;
+  if (isMarker) return true;
   if (rank < minRank || (source && entry.source !== source)) return false;
   return !pattern || pattern.test(entry.text) || (meta !== "" && pattern.test(meta));
 }
@@ -220,7 +346,11 @@ function applyFilter() {
   sourceButton.hidden = !source;
   sessionStorage.setItem("filter", JSON.stringify([filterInput.value, minRank, source]));
   notice = "";
+  refilter();
+}
 
+/** Shows the rows that pass, and hides the rest. */
+function refilter() {
   // Keep the reader's place, so an error found by filtering can be read in context.
   const anchor = pinned ?? (feed.active ? null : shown[inView()[0]]);
   // Most keystrokes change few rows, so touch only those: typing must not wait for the list.
@@ -288,6 +418,10 @@ function followLink() {
   if (!seq) return;
   const row = rowAt(seq);
   if (row) {
+    if (row.first < testStart && !showsEarlier) {
+      showsEarlier = true;
+      refilter();
+    }
     if (!row.shown) clearFilter();
     pin(row);
     reveal(row);
@@ -330,20 +464,26 @@ function markRead({ client, ts, seqs }) {
 
 function update() {
   const isFiltered = pattern !== null || minRank > 0 || source !== "";
-  const held = rows.length > 0 ? rows.at(-1).last - oldest + 1 : 0;
-  const older = rows.length > 0 ? rows[0].first - oldest : 0;
-  const found = shown.reduce((sum, row) => sum + row.last - row.first + 1, 0).toLocaleString();
+  const older = olderLines();
+  const past = rows.slice(0, indexOf(testStart - 1) + 1);
+  const isTucked = past.length > 0 && !showsEarlier;
+  const held = count(isTucked ? rows.slice(past.length) : rows).lines + (isTucked ? 0 : older);
+  const found = count(shown).lines;
+  const plus = older > 0 && !isTucked ? "+" : "";
   matches.textContent =
     filterInput.validationMessage ||
     notice ||
-    (isFiltered ? `${found}${older > 0 ? "+" : ""} of ${held.toLocaleString()}` : "");
+    (isFiltered ? `${found.toLocaleString()}${plus} of ${held.toLocaleString()}` : "");
+  earlier.hidden = past.length === 0;
+  earlier.ariaExpanded = String(showsEarlier);
+  earlier.textContent = `Earlier: ${tally(past)}`;
   strip.dataset.older = older > 0 ? `+${older.toLocaleString()}` : "";
   strip.title =
     older > 0
       ? `${older.toLocaleString()} older lines: only agents can read them`
       : "Every line, oldest first";
-  empty.hidden = rows.length > 0;
-  showAll.hidden = rows.length === 0 || shown.length > 0;
+  empty.hidden = count(rows).lines > 0;
+  showAll.hidden = !isFiltered || held === 0 || found > 0;
   sample.draw(rows);
   updateView();
 }
@@ -431,8 +571,21 @@ function createItem({ entry, meta, shown: isShown }) {
   return item;
 }
 
+/** A line across the page, with who left it and when. */
+function createMarker({ first, entry: { ts, text, marker }, shown: isShown }) {
+  const item = el("li", "marker");
+  item.hidden = !isShown;
+  item.value = first;
+  const time = el("a", "time", clock(ts));
+  time.href = `#${first}`;
+  time.title = `#${first} · ${utc(ts)}`;
+  item.append(time, el("span", "label", `${marker === PERSON ? "You" : marker}: ${text}`));
+  return item;
+}
+
 /** What changes when a line repeats, an agent reads it or the start of a run is dropped. */
-function refresh({ el: item, first, last, entry, since, readSeqs, readBy }) {
+function refresh({ isMarker, el: item, first, last, entry, since, readSeqs, readBy }) {
+  if (isMarker) return;
   const [read, time] = item.children;
   const runs = last - first + 1;
   item.value = first;

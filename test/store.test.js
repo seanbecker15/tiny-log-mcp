@@ -60,13 +60,103 @@ test("read honors after, filter and limit, newest kept", () => {
   );
 });
 
-test("clear empties the buffer but the cursor keeps counting", () => {
+test("erase empties the buffer, leaves a marker and keeps counting", () => {
+  const store = createStore();
+  store.add({ text: "a", level: "error" });
+  store.add({ text: "b" });
+  assert.deepEqual(store.erase("agent"), { cursor: 3, erased: 2, errors: 1 });
+  const [marker, ...rest] = store.read(all()).entries;
+  assert.deepEqual([marker.seq, marker.marker], [3, "agent"]);
+  assert.equal(marker.text, "erased the logs (2 entries, 1 error)");
+  assert.deepEqual(rest, []);
+  assert.equal(store.add({ text: "c" }).seq, 4);
+  assert.deepEqual(createStore().erase("agent"), { cursor: 0, erased: 0, errors: 0 });
+});
+
+test("readers are told what an erase took from them", () => {
+  const store = createStore();
+  for (let i = 1; i <= 4; i++) store.add({ text: `m${i}`, level: i === 4 ? "error" : "info" });
+  store.erase("agent");
+  const behind = store.read(all({ after: 2 }));
+  assert.equal(behind.evicted, 0);
+  assert.equal(behind.satisfied, false);
+  const { by, first, last, entries, errors } = /** @type {any} */ (behind.erased);
+  assert.deepEqual([by, first, last, entries, errors], ["agent", 1, 4, 4, 1]);
+  assert.equal(store.read(all()).erased?.last, 4, "without a cursor too");
+  assert.equal(store.read(all({ before: 3 })).erased?.last, 4, "and when paging back");
+  assert.equal(store.read(all({ after: 5 })).erased, null, "but not once it is old news");
+
+  store.add({ text: "m6" });
+  store.erase("the user");
+  const both = /** @type {any} */ (store.read(all({ after: 1 })).erased);
+  assert.deepEqual([both.by, both.first, both.last, both.entries], ["agent and the user", 1, 6, 5]);
+});
+
+test("erased entries are not counted as dropped by a full buffer", () => {
+  const store = createStore({ capacity: 3 });
+  for (let i = 1; i <= 3; i++) store.add({ text: `old ${i}` });
+  store.erase("agent"); // the marker is #4
+  for (let i = 5; i <= 8; i++) store.add({ text: `new ${i}` });
+  const page = store.read(all({ after: 1 }));
+  assert.equal(page.evicted, 2, "#4 and #5");
+  assert.equal(page.erased?.entries, 3);
+  assert.equal(store.read(all()).erased, null, "the buffer no longer starts at the erase");
+  assert.equal(store.read(all({ after: 0 })).erased?.entries, 3, "0 is a cursor too");
+});
+
+test("many erases, and erases of markers alone, lose no count", () => {
   const store = createStore();
   store.add({ text: "a" });
+  store.erase("agent");
+  for (let i = 0; i < 150; i++) store.erase("agent");
+  assert.equal(store.read(all({ after: 0 })).erased?.entries, 1);
+  for (let i = 0; i < 150; i++) {
+    store.add({ text: "b" });
+    store.erase("agent");
+  }
+  const page = store.read(all({ after: 0 }));
+  assert.deepEqual([page.erased?.entries, page.evicted], [151, 0]);
+});
+
+test("markers pass every filter and never count as a match", async () => {
+  const store = createStore();
+  store.add({ text: "a" });
+  store.mark("  before\nthe fix ", "agent");
   store.add({ text: "b" });
-  assert.deepEqual(store.clear(), { cursor: 2, cleared: 2 });
-  assert.equal(store.size, 0);
-  assert.equal(store.add({ text: "c" }).seq, 3);
+  const strict = all({ level_min: "error", include: "zzz", source: "zzz", exclude: "fix" });
+  const page = store.read(strict);
+  assert.deepEqual(
+    page.entries.map((e) => e.text),
+    ["before the fix"],
+  );
+  assert.deepEqual([page.satisfied, page.searched, page.omitted], [false, 2, 0]);
+  assert.throws(() => store.mark(" \n ", "agent"), /label/);
+
+  // The word that ends a wait may be in a label, which is not the app saying it.
+  const waiting = store.wait(all({ after: 3, until: "done" }), 1000);
+  store.mark("done with the fix", "agent");
+  store.add({ text: "BOOM", level: "error" });
+  store.erase("the user");
+  store.add({ text: "done" });
+  const waited = await waiting;
+  assert.equal(waited.entries.at(-1)?.text, "done");
+  assert.equal(waited.erased?.errors, 1);
+});
+
+test("limit counts logs, and keeps the marker they come after", () => {
+  const store = createStore();
+  store.mark("test 1", "agent");
+  store.add({ text: "a" });
+  store.mark("test 2", "agent");
+  store.add({ text: "b" });
+  store.add({ text: "c" });
+  const texts = (limit) => store.read(all({ limit })).entries.map((e) => e.text);
+  assert.deepEqual(texts(1), ["c"]);
+  assert.deepEqual(texts(2), ["test 2", "b", "c"]);
+  assert.equal(store.read(all({ limit: 2 })).omitted, 1);
+  for (let i = 0; i < 10; i++) store.mark(`spam ${i}`, "agent");
+  assert.deepEqual(texts(1), ["c", "spam 9"], "markers cannot take the place of logs");
+  assert.equal(store.read(all({ limit: 3 })).entries.length, 6, "or flood a read");
 });
 
 test("read says what limit left out and where to continue", () => {
@@ -216,19 +306,20 @@ test("multiple waiters with different filters are each satisfied", async () => {
   assert.equal((await errors).entries[0].text, "fail");
 });
 
-test("subscribe receives entries and clears until unsubscribed", () => {
+test("subscribe receives entries and erases until unsubscribed", () => {
   const store = createStore();
   const events = [];
   const stop = store.subscribe((event, payload) =>
     events.push([event, payload.text ?? payload.cursor]),
   );
   store.add({ text: "a" });
-  store.clear();
+  store.erase("agent");
   stop();
   store.add({ text: "b" });
   assert.deepEqual(events, [
     ["entry", "a"],
-    ["clear", 1],
+    ["erase", 1],
+    ["entry", "erased the logs (1 entry, 0 errors)"],
   ]);
 });
 

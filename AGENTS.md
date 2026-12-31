@@ -39,7 +39,8 @@ Ephemeral local log collector + MCP server. Zero runtime dependencies, Node ≥ 
 ## Layout
 
 - `bin/tiny-log-mcp.js` — CLI: `mcp` (default), `serve`, `pipe`, `tail`.
-- `src/store.js` — ring buffer: `add`, `read` (one page plus its cursor), `wait`, `subscribe`, `clear`.
+- `src/store.js` — ring buffer: `add`, `read` (one page plus its cursor), `wait`, `mark`,
+  `subscribe`, `erase`.
 - `src/filter.js` — the one filter vocabulary, shared by HTTP, `/stream`, `tail` and MCP.
 - `src/record.js` — turns any logger's JSON record into an entry; shared by `/ingest` and `pipe`.
 - `src/deadline.js` — stops a regular expression that runs too long.
@@ -52,7 +53,7 @@ Ephemeral local log collector + MCP server. Zero runtime dependencies, Node ≥ 
 - `src/activity.js` — presence and the transcript of what agents received.
 - `src/pipe.js`, `src/tail.js` — the CLI's writer and reader.
 - `public/` — `index.*` is the log viewer and `activity.*` the page of what agents read. They share
-  `page.js` (feed, following, clearing, folding) and `index.css`. `core.js` draws the strip that
+  `page.js` (feed, following, folding) and `index.css`. `core.js` draws the strip that
   replaces the scrollbar. `client.js` is the browser drop-in. No build step.
 
 ## Rules
@@ -61,8 +62,11 @@ Ephemeral local log collector + MCP server. Zero runtime dependencies, Node ≥ 
 - Types live in JSDoc (`Entry`, `Filter`, `Store`, `Listener`, …). Annotate new functions; `pnpm typecheck` must stay clean.
 - Filtering is read-time only. Never drop entries at ingest — several agents may read the same buffer with different filters.
 - Never skip an entry silently. A page and its cursor come from one synchronous `store.read`, and
-  the header reports whatever `limit` or eviction left out. The writers (`pipe`, `client.js`) report
-  what they drop. Keep `seq` monotonic across `clear()`.
+  the header reports whatever `limit`, eviction or an erase left out. The writers (`pipe`, `client.js`) report
+  what they drop. Keep `seq` monotonic across `erase()`.
+- Starting over and deleting are separate acts. A marker removes nothing and changes nobody's reads;
+  only `erase` deletes, and it tells every reader. The viewer's **New test** hides lines in its own
+  tab and nowhere else.
 - Reject unknown or invalid parameters. An ignored filter looks to an agent like one that worked.
 - Only `/ingest` answers other origins. Every new read route goes behind `refuseRead`, or a website
   can read dev logs.

@@ -4,7 +4,7 @@ import http from "node:http";
 import { BlockList, isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import pkg from "../package.json" with { type: "json" };
-import { createActivity, seqRanges } from "./activity.js";
+import { createActivity, eraseLogs, seqRanges } from "./activity.js";
 import {
   createJudge,
   FILTER_KEYS,
@@ -46,6 +46,8 @@ const MAX_BACKLOG_BYTES = 64 * 1024 * 1024;
 /** Matches MAX_ENTRIES in public/index.js. */
 const VIEWER_ENTRIES = 10_000;
 const HEARTBEAT_MS = 25_000;
+/** Who a marker from the viewer is from. Matches PERSON in public/index.js. */
+const THE_PERSON = "the user";
 const PUBLIC_DIR = new URL("../public/", import.meta.url);
 
 const LOOPBACK = /^(::1$|(::ffff:)?127\.)/;
@@ -193,9 +195,11 @@ async function handle(store, activity, refuse, req, res) {
 
   switch (`${req.method} ${pathname}`) {
     case "GET /logs":
-      return readLogs(store, res, url);
+      return readLogs(store, activity, res, url);
     case "DELETE /logs":
-      return sendJson(res, 200, store.clear());
+      return sendJson(res, 200, eraseLogs(store, activity, sender(req)));
+    case "POST /markers":
+      return addMarker(store, req, res);
     case "GET /events":
       return sendEvents(activity, res, (send) => {
         // `oldest` tells the viewer what the buffer still holds, and so when to drop a row.
@@ -218,7 +222,10 @@ async function handle(store, activity, refuse, req, res) {
     case "GET /activity-events":
       return sendEvents(activity, res, (send) => {
         send("replay", activity.recent());
-        return activity.subscribe(send);
+        // After an erase the page draws its list again, as it does when it connects.
+        return activity.subscribe((event, data) =>
+          send(event === "erase" ? "replay" : event, data),
+        );
       });
     case "GET /activity-state":
       return sendJson(res, 200, { presence: activity.snapshot(), deliveries: activity.recent() });
@@ -250,6 +257,26 @@ function newest(store) {
     return bytes > MAX_BACKLOG_BYTES / 4;
   });
   return entries.slice(tooMany + 1);
+}
+
+/** Only a browser sends these headers, and only the viewer gets past `refuseRead` with them. */
+/** @param {http.IncomingMessage} req */
+function sender(req) {
+  return req.headers["sec-fetch-site"] || req.headers.origin ? THE_PERSON : "an HTTP client";
+}
+
+/** @param {Store} store @param {http.IncomingMessage} req @param {http.ServerResponse} res */
+async function addMarker(store, req, res) {
+  const body = await readBody(req);
+  if (body === null) return sendJson(res, 413, { error: `body exceeds ${MAX_BODY_BYTES} bytes` });
+  let label;
+  try {
+    ({ label } = JSON.parse(body));
+  } catch {
+    // Reported below, with every other body that has no label.
+  }
+  if (typeof label !== "string") return sendJson(res, 400, { error: "expected {label: string}" });
+  sendJson(res, 200, { cursor: store.mark(label, sender(req)).seq });
 }
 
 /** Who read what, without the text. @param {import("./activity.js").ActivityDelivery} delivery */
@@ -357,10 +384,11 @@ function toBatch(parsed) {
 
 /**
  * @param {Store} store
+ * @param {Activity} activity
  * @param {http.ServerResponse} res
  * @param {URL} url
  */
-async function readLogs(store, res, url) {
+async function readLogs(store, activity, res, url) {
   const params = Object.fromEntries(url.searchParams);
   rejectUnknown(params, [...FILTER_KEYS, "wait"]);
   const wait = Math.min(nonNegativeInt(params.wait, 0, "wait"), MAX_WAIT_MS);
@@ -371,9 +399,10 @@ async function readLogs(store, res, url) {
     wait,
     gone.signal,
   );
+  activity.noteRead("an HTTP client", seqRanges(entries));
   sendJson(res, 200, {
     ...page,
-    count: entries.length,
+    count: entries.filter((entry) => !entry.marker).length,
     timed_out: wait > 0 && !satisfied,
     entries,
   });
@@ -435,19 +464,23 @@ function stream(store, activity, refuse, req, socket, head) {
   if (!ws) return;
   const watcher = activity.open("stream");
   ws.onClose(watcher.close);
+  const { erases } = activity;
   /** @param {import("./store.js").Entry} entry @param {boolean} ended */
   const emit = (entry, ended) => {
     if (ws.closed) return;
     const text =
       params.format === "json" ? formatJson(entry) : formatEntries([entry], { maxChars });
     ws.send(text);
+    const seqs = seqRanges([entry]);
+    activity.noteRead("a watch", seqs);
     activity.deliver({
       channel: "stream",
       client: watcher.id,
       tool: "monitor",
-      args: params,
+      // The patterns of a watch that outlives an erase can quote what was erased.
+      args: erases === activity.erases ? params : {},
       text,
-      seqs: seqRanges([entry]),
+      seqs,
       error: false,
     });
     if (ended) ws.close(1000, "until matched");

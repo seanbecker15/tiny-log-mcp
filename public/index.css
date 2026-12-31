@@ -269,6 +269,8 @@ nav [aria-current] {
   outline-offset: -2px;
 }
 
+#new-test,
+#more,
 #clear {
   display: flex;
   flex: none;
@@ -279,7 +281,13 @@ nav [aria-current] {
   color: var(--muted);
 }
 
-#clear:hover {
+#new-test {
+  color: var(--ink);
+  background: var(--raised);
+}
+
+:is(#new-test, #more, #clear):hover,
+#more[aria-expanded="true"] {
   color: var(--ink);
   background: var(--raised);
 }
@@ -289,6 +297,53 @@ nav [aria-current] {
 }
 
 #clear[data-armed] {
+  color: var(--bg);
+  background: var(--error);
+}
+
+/* The rare action, out of reach of a hand going for the common one. */
+#menu {
+  position: relative;
+  margin-left: -0.5rem;
+}
+
+#new-test:hover {
+  background: var(--line);
+}
+
+#actions {
+  position: absolute;
+  top: calc(100% + 0.5rem);
+  right: 0;
+  width: max-content;
+  max-width: min(20rem, 85vw);
+  padding: 0.25rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+#actions button {
+  padding: 0.4rem 0.6rem;
+}
+
+#actions button:hover {
+  background: var(--raised);
+}
+
+#erase {
+  color: var(--error);
+}
+
+#confirm {
+  padding: 0.5rem;
+}
+
+#confirm p {
+  margin: 0 0 0.75rem;
+}
+
+#actions #erase-yes {
   color: var(--bg);
   background: var(--error);
 }
@@ -335,6 +390,36 @@ main {
 #log li,
 #log a {
   scroll-margin-top: var(--bar);
+}
+
+/* A line across the page, not a line of the log. */
+#log .marker {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  padding-block: 0.35rem;
+}
+
+.marker .label {
+  font: 13px / 20px var(--label);
+  overflow-wrap: anywhere;
+}
+
+.marker::after {
+  flex: 1;
+  min-width: 1rem;
+  border-top: 1px solid var(--grain);
+  content: "";
+}
+
+#earlier {
+  display: block;
+  width: 100%;
+  padding: 0.35rem 0.75rem;
+  border-radius: 0;
+  color: var(--muted);
+  background: var(--raised);
+  text-align: left;
 }
 
 #log .warn {
@@ -618,6 +703,10 @@ main {
   color: var(--level);
 }
 
+.payload.erased {
+  color: var(--muted);
+}
+
 .payloads:has([data-error]) {
   border-color: var(--error);
   color: var(--error);
@@ -649,18 +738,12 @@ main {
 
   .filter {
     order: 1;
-    flex-basis: calc(100% - 3.5rem);
+    flex-basis: calc(100% - 8.5rem);
   }
 
-  .logs-page #clear {
+  #new-test,
+  #menu {
     order: 2;
-  }
-
-  /* No room to grow beside the filter, so it covers the end of it. */
-  .logs-page #clear[data-armed] {
-    position: absolute;
-    right: 0.75rem;
-    bottom: 0.5rem;
   }
 
   #watching {
@@ -721,7 +804,8 @@ main {
   display: none !important;
 }
 
-ol:not(:empty) + .empty {
+/* The log page decides by itself: markers alone are not logs. */
+ol:not(:empty, #log) + .empty {
   display: none;
 }
 

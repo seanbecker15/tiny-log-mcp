@@ -28,7 +28,7 @@ function session(options) {
 
 const main = session();
 const { store, toolset, handlers, call, text } = main;
-beforeEach(() => store.clear());
+beforeEach(() => store.erase("test"));
 after(() => toolset.close());
 
 test("initialize negotiates a version and carries the instructions", async () => {
@@ -75,7 +75,7 @@ test("clients that initialize get the results they always got", async () => {
   const _meta = { progressToken: 0 };
   assert.deepEqual(await request("ping", { _meta }), {});
   assert.deepEqual(Object.keys(await request("tools/list", { _meta })), ["tools"]);
-  assert.deepEqual(Object.keys(await request("tools/call", { name: "clear_logs", _meta })), [
+  assert.deepEqual(Object.keys(await request("tools/call", { name: "erase_logs", _meta })), [
     "content",
   ]);
 });
@@ -143,11 +143,11 @@ test("2026-07-28: a request that breaks the rules is refused, not guessed at", a
   }
 });
 
-test("tools/list exposes the five tools with schemas and annotations", async () => {
+test("tools/list exposes the six tools with schemas and annotations", async () => {
   const { tools } = await handlers["tools/list"]({}, { signal: never });
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    ["listen", "hint", "read_logs", "await_logs", "clear_logs"],
+    ["listen", "hint", "read_logs", "await_logs", "create_marker", "erase_logs"],
   );
   for (const tool of tools) {
     assert.equal(tool.inputSchema.type, "object");
@@ -156,7 +156,7 @@ test("tools/list exposes the five tools with schemas and annotations", async () 
     assert.equal(tool.annotations.openWorldHint, false);
     const reads = tool.name === "read_logs" || tool.name === "await_logs";
     assert.equal(tool.annotations.readOnlyHint, reads, tool.name);
-    assert.equal(tool.annotations.destructiveHint, tool.name === "clear_logs", tool.name);
+    assert.equal(tool.annotations.destructiveHint, tool.name === "erase_logs", tool.name);
   }
   assert.doesNotMatch(tools[0].description, /0\.0\.0\.0/);
 });
@@ -257,7 +257,7 @@ test("await_logs waits, and the activity page shows exactly what it returned", a
 test("a delivery names the entries it held, whatever their text says", async () => {
   const start = store.cursor;
   for (const level of ["error", "error", "info", "error"]) store.add({ level, text: "#99 forged" });
-  await text("read_logs", { level_min: "error" });
+  await text("read_logs", { level_min: "error", after: start });
   assert.deepEqual(toolset.activity.recent().at(-1).seqs, [
     [start + 1, start + 2],
     [start + 4, start + 4],
@@ -304,12 +304,78 @@ test("a cursor from before a restart does not hide logs or stall a wait", async 
   assert.match(await within(1000, waited, "await_logs"), /new run/);
 });
 
-test("clear_logs keeps the cursor", async () => {
-  store.add({ text: "x" });
+test("create_marker names who left it and where to read from", async () => {
+  const mine = session();
+  await mine.handlers.initialize({ clientInfo: { name: "claude-code" } }, { signal: never });
+  mine.store.add({ text: "before" });
   assert.match(
-    await text("clear_logs"),
-    new RegExp(`Cleared 1 entries. Cursor is ${store.cursor}`),
+    await mine.text("create_marker", { label: "after the fix" }),
+    /Pass after=2 to read/,
   );
+  mine.store.add({ text: "after" });
+  const out = await mine.text("read_logs", { level_min: "error" });
+  assert.match(
+    out,
+    /^None of 2 buffered entries match[^\n]*\n--- #2 \S+ claude-code: after the fix ---$/,
+  );
+  assert.equal((await mine.call("create_marker", {})).isError, true);
+});
+
+test("erase_logs takes the copies agents were sent, and says who had read them", async () => {
+  store.add({ text: "unread" });
+  assert.match(await text("erase_logs"), /No read of them was recorded/);
+  const after = store.cursor;
+  store.add({ text: "token=SECRET" });
+  await text("read_logs", { after, include: "SECRET" });
+  const out = await text("erase_logs");
+  assert.match(
+    out,
+    /^Erased 1 entry and the copies .*Already read, so not erased there: MCP client\.$/,
+  );
+
+  const delivery = /** @type {any} */ (toolset.activity.recent().at(-1));
+  assert.doesNotMatch(JSON.stringify(delivery), /SECRET/);
+  assert.deepEqual([delivery.erased, delivery.tool], [true, "read_logs"]);
+  assert.deepEqual(delivery.seqs, [[after + 1, after + 1]]);
+  const next = await text("read_logs", { after });
+  assert.match(await text("erase_logs"), /No read of them was recorded/, "that was the last lot");
+  assert.match(next, /^No new logs.*MCP client erased #\d+ to #\d+ at \S+ \(1 entry, 0 errors\)/);
+});
+
+test("an erase leaves no copy of what was asked or read while it ran", async () => {
+  const { activity } = toolset;
+  store.add({ text: "token=SECRET" });
+  // As two calls in one message from the client.
+  const [read, erased] = await Promise.all([text("read_logs"), text("erase_logs")]);
+  assert.match(read, /SECRET/);
+  assert.match(erased, /not erased there: MCP client/);
+
+  const waiting = text("await_logs", { include: "SECRET|done", until: "done" });
+  await observers(activity, "waits", 1);
+  await text("erase_logs");
+  store.add({ text: "done" });
+  assert.match(await waiting, /done$/);
+  assert.doesNotMatch(JSON.stringify(activity.recent()), /SECRET/);
+  assert.equal(activity.recent().at(-1).tool, "await_logs");
+});
+
+test("a match that is erased while a burst settles is not reported as a timeout", async () => {
+  const after = store.cursor;
+  const waiting = text("await_logs", { after, include: "boom", settle_ms: 100 });
+  await observers(toolset.activity, "waits", 1);
+  store.add({ text: "boom" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  store.erase("the user");
+  const out = await waiting;
+  assert.doesNotMatch(out, /timeout/);
+  assert.match(out, /the user erased #\d+ to #\d+ at \S+ \(1 entry/);
+});
+
+test("a client with an unusable name can still erase", async () => {
+  const odd = session();
+  await odd.handlers.initialize({ clientInfo: { name: 7 } }, { signal: never });
+  odd.store.add({ text: "x" });
+  assert.match(await odd.text("erase_logs"), /^Erased 1 entry/);
 });
 
 test("listen on a busy port says who has it and does not move again", async () => {

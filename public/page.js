@@ -1,9 +1,7 @@
-/** What both pages share: the connection, following the newest row, clearing, folding, time. */
+/** What both pages share: the connection, following the newest row, folding, time. */
 
 const FOLD_LINES = 14;
 const FOLD_CHARS = 1500;
-/** An armed button goes back to safe if nobody confirms. */
-const ARMED_MS = 4000;
 
 const root = document.documentElement;
 
@@ -119,34 +117,6 @@ export function follow(list) {
       return following;
     },
   };
-}
-
-/**
- * A clear button that asks first, in place: one press spells out what will
- * happen, a second does it. Double-clicks count once.
- *
- * @param {string} path what to DELETE
- */
-export function clearButton(path) {
-  const button = document.getElementById("clear");
-  const label = button.querySelector("span");
-  let timer;
-  const arm = (armed) => {
-    clearTimeout(timer);
-    button.toggleAttribute("data-armed", armed);
-    label.textContent = armed ? button.dataset.confirm : "";
-    if (armed) timer = setTimeout(arm, ARMED_MS, false);
-  };
-  button.addEventListener("click", (event) => {
-    if (event.detail > 1) return;
-    const armed = button.hasAttribute("data-armed");
-    if (armed) fetch(path, { method: "DELETE" });
-    arm(!armed);
-  });
-  button.addEventListener("blur", () => arm(false));
-  button.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") arm(false);
-  });
 }
 
 /**
