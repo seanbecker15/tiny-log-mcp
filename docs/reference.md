@@ -94,10 +94,28 @@ Returns as soon as something matches. Accepts everything `read_logs` does except
 
 Pass `after`. Without it, a match already in the buffer returns at once, and the response says so.
 
-### `clear_logs`
+### `create_marker`
 
-Empties the buffer for everyone reading it. The cursor keeps counting. Prefer `after` when another
-agent may be reading.
+Puts a labelled line in the logs: a test starts, a fix is in, a server restarted. Returns the cursor
+to read from there.
+
+| Argument | Type | Behavior |
+| --- | --- | --- |
+| `label` | string | A few words, required. Cut at 120 characters. The caller's name and the time are added. |
+
+A marker removes nothing and does not change where anyone's reads start. Every filter lets it
+through, and it never counts as a match, so it cannot end an `await_logs`. It says where something
+started, not which later lines belong to it: when two agents run the app at once, give each run its
+own `source`.
+
+### `erase_logs`
+
+Deletes the logs for everyone reading them, and the copies of them on the Agents page, which keeps
+who read which entries and when. Use it for something that must not stay, such as a leaked secret.
+To start a test, use `create_marker`.
+
+The cursor keeps counting. The next read says who erased what and when, and a marker does the same
+for open watches. Whoever already read the logs still has what they read; the response names them.
 
 ## Filters
 
@@ -135,8 +153,10 @@ once without `after`.
 - Identical neighbors collapse into one entry with a repeat count.
 - `max_chars` cuts each entry, metadata included. Default `800`; `0` never cuts. A cut entry shows
   how to read it whole.
-- The first line reports anything missing: older matches beyond `limit`, or entries the full buffer
-  dropped after your cursor.
+- A line that starts with `---` is a [marker](#create_marker), not app output:
+  `--- #4814 12:05:02.118 claude-code: after the coupon fix ---`. Text from an app cannot start one.
+- The first line reports anything missing: older matches beyond `limit`, entries the full buffer
+  dropped after your cursor, or entries someone erased.
 - Levels from Pino, Bunyan, Python, syslog and other loggers map onto the six above.
 - Terminal escapes and control characters are removed.
 
@@ -206,7 +226,7 @@ curl "http://127.0.0.1:7710/ingest?source=worker&level=warn" -d "queue is full"
 
 The listener is local-only by default. To test from a phone, call `listen({host: "0.0.0.0"})` or set
 `TINY_LOG_HOST=0.0.0.0`. The response lists the addresses to use, and the snippets from `hint` use
-the first one. Until you switch back, anyone on that network can read, write and clear the logs.
+the first one. Until you switch back, anyone on that network can read, write and erase the logs.
 
 ## Log viewer
 
@@ -218,7 +238,9 @@ agent has read. Point at it to see who and when.
 - Click a source to see only that one. Click a time to pin a line, which also puts it in the
   address. The line stays in view when you change the filter.
 - Times are local. Point at one for the sequence number and the UTC time that agents see.
-- Clearing asks for a second press, because it empties the buffer for agents too.
+- **New test** tucks earlier lines away in this tab and leaves a marker that agents see. Nothing is
+  deleted: press **Earlier** to bring the lines back.
+- **Erase logs** is in the menu beside it. It asks first, because it deletes them for agents too.
 
 **Agents** shows exactly what each agent received. Its warnings and errors link back to the log.
 
@@ -227,9 +249,10 @@ agent has read. Point at it to see who and when.
 | Method | Path | Behavior |
 | --- | --- | --- |
 | `POST` | `/ingest` | Store logs. Returns `{accepted, cursor}`. |
-| `GET` | `/logs` | Return `{cursor, omitted, evicted, stale, count, timed_out, entries}`. Accepts the filters, plus `wait=<ms>` to wait up to 10 minutes for a match. |
-| `DELETE` | `/logs` | Empty the buffer. |
-| `GET` | `/stream` | WebSocket with one text frame per match. Starts from now unless `after` is set. Accepts the filters, `format=json` and `max_chars`. Replays at most 1,000 entries; `limit` has no effect. |
+| `GET` | `/logs` | Return `{cursor, omitted, evicted, erased, stale, count, timed_out, entries}`. Accepts the filters, plus `wait=<ms>` to wait up to 10 minutes for a match. Entries with a `marker` field are markers, and `count` leaves them out. |
+| `DELETE` | `/logs` | Erase the logs, as `erase_logs` does. Returns `{cursor, erased, errors, readers}`. |
+| `POST` | `/markers` | Add a marker: `{"label": "after the fix"}`. Returns `{cursor}`. |
+| `GET` | `/stream` | WebSocket with one text frame per match, and one per marker. Starts from now unless `after` is set. Accepts the filters, `format=json` and `max_chars`. Replays at most 1,000 matches; `limit` has no effect. |
 | `GET` | `/health` | Return `{ok, name, version, cursor, size}`. |
 | `GET` | `/`, `/activity` | Log viewer, and a page showing exactly what agents received. |
 | `GET` | `/client.js` | The browser script. |
@@ -311,7 +334,8 @@ second uses another port, and an app wired to 7710 keeps sending to the first. P
 URL from `listen`, or read the other session with `npx -y tiny-log-mcp tail --port 7710`.
 
 **Codex chats see each other's logs.** Recent Codex versions run one server for all chats in the same
-folder, so those chats share a buffer. Pass `after` cursors there instead of calling `clear_logs`.
+folder, so those chats share a buffer. Pass `after` cursors, and label your runs with
+`create_marker`.
 
 **Browser logs do not arrive.** Look for Content Security Policy or mixed-content errors in the
 browser console. Allow the listener in your development policy only, or forward from your logger.

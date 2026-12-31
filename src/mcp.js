@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import pkg from "../package.json" with { type: "json" };
-import { createActivity, seqRanges } from "./activity.js";
+import { createActivity, eraseLogs, seqRanges } from "./activity.js";
 import {
   DEFAULT_LIMIT,
   FilterError,
@@ -49,10 +49,10 @@ const CAPABILITIES = { tools: {} };
  * @typedef {object} Tool
  * @property {string} name
  * @property {string} description
- * @property {{type: "object", properties: Record<string, any>, additionalProperties: false}} inputSchema
+ * @property {{type: "object", properties: Record<string, any>, required?: string[], additionalProperties: false}} inputSchema
  * @property {ToolAnnotations} annotations
  * @property {boolean} [readsLogs] its result is recorded on the activity page
- * @property {(args: Record<string, any>, signal: AbortSignal) => Promise<string | {text: string, seqs: import("./activity.js").SeqRange[]}>} handler
+ * @property {(args: Record<string, any>, signal: AbortSignal, caller: string) => Promise<string | {text: string, seqs: import("./activity.js").SeqRange[]}>} handler
  */
 
 const FILTER_PROPERTIES = {
@@ -111,6 +111,13 @@ export function createTools({ store, defaults = {} }) {
   /** @type {Listener | null} */
   let listener = null;
   const activity = createActivity();
+
+  /** @param {import("./store.js").Page} page @param {Record<string, any>} request @param {string} caller */
+  function deliverPage(page, request, caller) {
+    const result = formatPage(page, request);
+    activity.noteRead(caller, result.seqs);
+    return result;
+  }
 
   /** Binds run one at a time: parallel tool calls must not open two listeners. */
   /** @type {Promise<unknown>} */
@@ -235,8 +242,8 @@ export function createTools({ store, defaults = {} }) {
         openWorldHint: false,
       },
       readsLogs: true,
-      async handler(args) {
-        return formatPage(store.read(parseFilter(args, store.cursor)), args);
+      async handler(args, _signal, caller) {
+        return deliverPage(store.read(parseFilter(args, store.cursor)), args, caller);
       },
     },
     {
@@ -282,7 +289,7 @@ export function createTools({ store, defaults = {} }) {
         openWorldHint: false,
       },
       readsLogs: true,
-      async handler(args, signal) {
+      async handler(args, signal, caller) {
         const filter = parseFilter(args, store.cursor);
         const timeout = Math.min(args.timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_WAIT_MS);
         const settle = Math.min(args.settle_ms ?? DEFAULT_SETTLE_MS, MAX_SETTLE_MS);
@@ -291,28 +298,67 @@ export function createTools({ store, defaults = {} }) {
         let page = await store.wait(filter, timeout, signal);
         if (page.satisfied && !filter.until && settle > 0) {
           await sleep(settle, undefined, { signal });
-          page = store.read(filter);
+          // An erase can take the match meanwhile. The wait was still not in vain, and the page says so.
+          page = { ...store.read(filter), satisfied: true };
         }
-        const buffered = !filter.after && (page.entries.at(-1)?.seq ?? Infinity) <= startedAt;
-        return formatPage(page, { ...args, waited: true, buffered });
+        const last = page.entries.findLast((entry) => !entry.marker);
+        const buffered = !filter.after && last !== undefined && last.seq <= startedAt;
+        return deliverPage(page, { ...args, waited: true, buffered }, caller);
       },
     },
     {
-      name: "clear_logs",
+      name: "create_marker",
       description:
-        "Discard all buffered logs (the cursor keeps counting). Prefer `after` cursors when " +
-        "other agents may be reading; use this to reset before an isolated reproduction.",
+        "Put a labelled line in the logs at this point, for anything worth finding again: a test " +
+        "starts, a fix is in, a server restarted, a note for whoever reads next. Nothing is " +
+        "removed, and every reader sees it whatever their filters. Returns the cursor to read " +
+        "from here. When the user is about to try something again, mark it first.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          label: {
+            type: "string",
+            description:
+              'What starts or changed here, in a few words, e.g. "after the coupon fix". Your name and the time are added.',
+          },
+        },
+        required: ["label"],
+        additionalProperties: false,
+      },
+      annotations: {
+        title: "Mark a point in the logs",
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+      async handler({ label = "" }, _signal, caller) {
+        const { seq } = store.mark(label, caller);
+        return `Marked #${seq}. Pass after=${seq} to read only what follows.`;
+      },
+    },
+    {
+      name: "erase_logs",
+      description:
+        "Delete all logs for everyone reading them, and the copies on the Agents page. Only for " +
+        "something that must not stay, such as a leaked secret, or when the user asks. Every " +
+        "reader is told. To start a test, use create_marker instead: it loses nothing.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
       annotations: {
-        title: "Clear buffered logs",
+        title: "Erase all logs",
         readOnlyHint: false,
         destructiveHint: true,
         idempotentHint: true,
         openWorldHint: false,
       },
-      async handler() {
-        const { cleared, cursor } = store.clear();
-        return `Cleared ${cleared} entries. Cursor is ${cursor}.`;
+      async handler(_args, _signal, caller) {
+        const { erased, cursor, readers } = eraseLogs(store, activity, caller);
+        const count = `${erased} ${erased === 1 ? "entry" : "entries"}`;
+        const kept =
+          readers.length > 0
+            ? ` Already read, so not erased there: ${readers.join(", ")}.`
+            : " No read of them was recorded.";
+        return `Erased ${count} and the copies on the Agents page. Cursor is ${cursor}.${kept}`;
       },
     },
   ];
@@ -372,13 +418,16 @@ export function createHandlers({ tools, activity }) {
           INVALID_PARAMS,
           `unknown tool: ${name}. Available: ${[...byName.keys()].join(", ")}`,
         );
+      const reported = isStateless(_meta) ? _meta[META.clientInfo]?.name : initializedBy;
+      const caller = typeof reported === "string" && reported ? reported : "MCP client";
+      const { erases } = activity;
       const waiting = name === "await_logs" ? activity.open("wait") : null;
       let text;
       /** @type {import("./activity.js").SeqRange[]} */
       let seqs = [];
       let error = false;
       try {
-        const result = await tool.handler(checkArgs(tool, args ?? {}), signal);
+        const result = await tool.handler(checkArgs(tool, args ?? {}), signal, caller);
         if (typeof result === "string") text = result;
         else ({ text, seqs } = result);
       } catch (err) {
@@ -388,18 +437,11 @@ export function createHandlers({ tools, activity }) {
         waiting?.close();
       }
       if (tool.readsLogs && !signal.aborted) {
-        const caller = isStateless(_meta) ? _meta[META.clientInfo]?.name : initializedBy;
-        const clientName = caller || "MCP client";
-        const client = waiting ? `${clientName} · ${waiting.id}` : clientName;
-        activity.deliver({
-          channel: "mcp",
-          client,
-          tool: name,
-          args: args ?? {},
-          text,
-          seqs,
-          error,
-        });
+        const client = waiting ? `${caller} · ${waiting.id}` : caller;
+        const delivery = { client, tool: name, args: args ?? {}, text, seqs, error };
+        // What was asked or read before an erase may hold what it took.
+        const erased = erases !== activity.erases && { args: {}, text: "", erased: true };
+        activity.deliver({ channel: "mcp", ...delivery, ...erased });
       }
       return { content: [{ type: "text", text }], ...(error && { isError: true }) };
     },

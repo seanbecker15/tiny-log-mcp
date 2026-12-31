@@ -46,6 +46,7 @@ export class SlowPatternError extends FilterError {
  * @property {RegExp | null} until the entry that ends a read; see `matches`
  * @property {number} limit newest entries kept
  * @property {boolean} stale `after` was past the cursor and was ignored
+ * @property {boolean} hasCursor `after` was given and is good, even when it is 0
  */
 
 /**
@@ -77,6 +78,7 @@ export function parseFilter(raw = {}, cursor = Number.POSITIVE_INFINITY) {
     until: toRegExp(raw.until, "until"),
     limit: Math.min(nonNegativeInt(raw.limit, DEFAULT_LIMIT, "limit") || DEFAULT_LIMIT, MAX_LIMIT),
     stale,
+    hasCursor: emptyToNull(raw.after) !== null && !stale,
   };
 }
 
@@ -97,7 +99,8 @@ export function rejectUnknown(raw, known) {
 /**
  * Whether an entry passes the filter, ignoring `limit`. An `until` match passes
  * even when `include` or `level_min` would hide it: otherwise a watch for
- * `include=checkout until=done` never sees the line that should end it.
+ * `include=checkout until=done` never sees the line that should end it. Markers
+ * always pass: they say what the lines around them belong to.
  *
  * @param {import('./store.js').Entry} entry
  * @param {Filter} filter
@@ -105,6 +108,7 @@ export function rejectUnknown(raw, known) {
  */
 export function matches(entry, filter) {
   if (entry.seq <= filter.after || entry.seq >= filter.before) return false;
+  if (entry.marker) return true;
   if (filter.source && !filter.source.test(entry.source ?? "")) return false;
   if (filter.exclude && hits(filter.exclude, entry)) return false;
   if (endsRead(entry, filter)) return true;
@@ -155,7 +159,7 @@ export function createJudge(filter) {
 
 /** @param {import('./store.js').Entry} entry @param {Filter} filter @returns {boolean} */
 export function endsRead(entry, { until }) {
-  return until !== null && until !== undefined && hits(until, entry);
+  return !entry.marker && until !== null && until !== undefined && hits(until, entry);
 }
 
 /** Tests what a reader sees: the text, or the metadata printed below it. */

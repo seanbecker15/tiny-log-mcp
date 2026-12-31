@@ -30,15 +30,26 @@
         <label title="Errors and above" class="error">E<input type="radio" name="level" aria-label="Error" /></label>
         <label title="Fatal only" class="error">F<input type="radio" name="level" aria-label="Fatal" /></label>
       </fieldset>
-      <button id="clear" type="button" aria-label="Clear logs, for agents too" title="Clear logs" data-confirm="Clear for agents too">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9M6.6 7v4M9.4 7v4" /></svg>
-        <span></span>
-      </button>
+      <button id="new-test" type="button" title="Tuck earlier lines away and mark the spot for agents. Nothing is deleted.">New test</button>
+      <div id="menu">
+        <button id="more" type="button" aria-label="More" title="More" aria-expanded="false" aria-controls="actions">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h.01M8 8h.01M13 8h.01" stroke-width="2.4" stroke-linecap="round" /></svg>
+        </button>
+        <div id="actions" hidden>
+          <button id="erase" type="button">Erase logs…</button>
+          <div id="confirm" hidden>
+            <p id="erase-what"></p>
+            <button id="erase-no" type="button">Cancel</button>
+            <button id="erase-yes" type="button">Erase for everyone</button>
+          </div>
+        </div>
+      </div>
     </header>
     <button id="newest" type="button" hidden>
       <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v11M3.5 9 8 13.5 12.5 9" /></svg>
     </button>
     <main>
+      <button id="earlier" type="button" class="fold" aria-expanded="false" hidden></button>
       <ol id="log"></ol>
       <section id="empty" class="empty">
         <svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><use href="/mark.svg#log" /></svg>

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import net from "node:net";
 import { after, afterEach, before, test } from "node:test";
+import { eraseLogs } from "../src/activity.js";
 import { startServer } from "../src/server.js";
 import { createStore } from "../src/store.js";
 import { runTail } from "../src/tail.js";
@@ -91,7 +92,7 @@ test("/stream reports an active monitor and records the exact delivered frame", 
 });
 
 test("/stream replays from `after` and closes itself on `until`", async () => {
-  store.clear();
+  store.erase("test");
   const first = store.add({ text: "step 1" });
   store.add({ text: "step 2" });
   const result = await (async () => {
@@ -126,7 +127,7 @@ test("/stream refuses cross-origin browsers and bad filters, allows same-origin"
 });
 
 test("/stream frames arrive intact at every WebSocket length encoding", async () => {
-  store.clear();
+  store.erase("test");
   const texts = [10, 125, 126, 5000, 65_535, 65_536, 200_000].map((n) => "é".repeat(n));
   const first = store.cursor;
   for (const text of texts) store.add({ text });
@@ -185,7 +186,7 @@ test("a client that floods or half-closes its socket is dropped", async () => {
 });
 
 test("runTail prints frames and resolves when until closes the stream", async () => {
-  store.clear();
+  store.erase("test");
   const output = collector();
   const pending = runTail({
     url: listener.url,
@@ -237,4 +238,18 @@ test("a watch whose pattern keeps being slow ends and says why", async () => {
   const { code, reason } = await pending;
   assert.equal(code, 1008);
   assert.match(reason, /patterns took too long/);
+});
+
+test("/stream passes on markers and erases, whatever the filter", async () => {
+  const pending = collect({ include: "nothing matches this", until: "fix" }, 2);
+  await observers(listener.activity, "streams", 1);
+  store.mark("before the fix", "agent");
+  eraseLogs(store, listener.activity, "the user");
+  const { frames, ws, opened } = await pending;
+  assert.equal(opened, true, "a label does not end a watch");
+  assert.match(frames[0], /^--- #\d+ \S+ agent: before the fix ---$/);
+  assert.match(frames[1], /^--- #\d+ \S+ the user: erased the logs/);
+  const last = /** @type {any} */ (listener.activity.recent().at(-1));
+  assert.deepEqual([last.args, last.seqs], [{}, []], "its patterns can quote what was erased");
+  ws.close();
 });

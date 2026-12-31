@@ -1,12 +1,14 @@
-import { clearButton, clock, connect, el, fold, follow, utc } from "./page.js";
+import { clock, connect, el, fold, follow, utc } from "./page.js";
 
 const MAX_DELIVERIES = 200;
+/** An armed button goes back to safe if nobody confirms. */
+const ARMED_MS = 4000;
 
 const list = document.getElementById("deliveries");
 const feed = follow(list);
 const clear = () => list.replaceChildren();
 
-clearButton("/activity");
+clearButton();
 connect("/activity-events", {
   replay(deliveries) {
     clear();
@@ -50,7 +52,8 @@ function heading({ ts, client, tool, args, seqs }) {
   return el("div", "heading", el("strong", "", client), time, el("code", "", tool, ...parts));
 }
 
-function payload({ text, error }) {
+function payload({ text, error, erased }) {
+  if (erased) return el("div", "payload erased", "Erased with the logs");
   const box = el("div", "text", ...tinted(text));
   const block = el("div", "payload", box, ...fold(box, text, feed.pause));
   block.toggleAttribute("data-error", error);
@@ -65,5 +68,31 @@ function tinted(text) {
     const link = el("a", level.toLowerCase(), part);
     link.href = `/#${seq}`;
     return link;
+  });
+}
+
+/**
+ * A clear button that asks first, in place: one press spells out what will
+ * happen, a second does it. Double-clicks count once.
+ */
+function clearButton() {
+  const button = document.getElementById("clear");
+  const label = button.querySelector("span");
+  let timer;
+  const arm = (armed) => {
+    clearTimeout(timer);
+    button.toggleAttribute("data-armed", armed);
+    label.textContent = armed ? button.dataset.confirm : "";
+    if (armed) timer = setTimeout(arm, ARMED_MS, false);
+  };
+  button.addEventListener("click", (event) => {
+    if (event.detail > 1) return;
+    const armed = button.hasAttribute("data-armed");
+    if (armed) fetch("/activity", { method: "DELETE" });
+    arm(!armed);
+  });
+  button.addEventListener("blur", () => arm(false));
+  button.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") arm(false);
   });
 }

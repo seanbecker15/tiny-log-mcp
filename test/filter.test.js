@@ -13,6 +13,7 @@ test("parseFilter defaults", () => {
     until: null,
     limit: 100,
     stale: false,
+    hasCursor: false,
   });
 });
 

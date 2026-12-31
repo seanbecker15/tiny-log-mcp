@@ -24,7 +24,7 @@ Reading — pick by how long you are waiting:
 - read_logs: what is there now. Pass the last cursor as \`after\` and filter tightly.
 - await_logs: one thing you expect soon. \`until=<regex>\` returns everything through a terminal line.
 - Watch, while the user tests by hand: Monitor in Claude Code, \`tail\` elsewhere; \`listen\` prints both commands. Tell the user what to try, then leave them room to explore. Match the lines you would act on, failure signatures included.
-Prefer \`after\` over clear_logs when other agents share the buffer.`;
+Call create_marker when something starts or changes: a test, a fix, the user trying again. A line like \`--- #12 12:04:31.220 claude-code: after the fix ---\` is a marker, not app output.`;
 
 /** @param {string} url @param {string} args */
 function command(url, args) {

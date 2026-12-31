@@ -32,7 +32,7 @@ test("startServer binds a free port when asked for 0", () => {
 });
 
 test("POST /ingest accepts a batch, a bare array, a single object and plain text", async () => {
-  store.clear();
+  store.erase("test");
   let res = await post("/ingest", {
     source: "api",
     entries: [
@@ -72,7 +72,7 @@ test("POST /ingest accepts a batch, a bare array, a single object and plain text
 });
 
 test("POST /ingest joins console-style args when no message is given", async () => {
-  store.clear();
+  store.erase("test");
   const res = await post("/ingest", {
     source: "api",
     entries: [
@@ -80,7 +80,7 @@ test("POST /ingest joins console-style args when no message is given", async () 
     ],
   });
   assert.equal(res.body.accepted, 1);
-  const [entry] = store.read({ after: 0, limit: 1 }).entries;
+  const entry = store.read({ after: 0, limit: 1 }).entries.at(-1);
   assert.equal(entry.text, 'user {"id":7} 42 null Error: boom\n    at x');
   assert.equal(entry.level, "warn");
 });
@@ -101,7 +101,7 @@ test("only /ingest answers cross-origin", async () => {
 });
 
 test("GET /logs filters and returns a cursor; bad filters are 400", async () => {
-  store.clear();
+  store.erase("test");
   await post("/ingest", {
     source: "api",
     entries: [
@@ -111,7 +111,7 @@ test("GET /logs filters and returns a cursor; bad filters are 400", async () => 
   });
   const res = await json("/logs?level_min=warn");
   assert.equal(res.body.count, 1);
-  assert.equal(res.body.entries[0].text, "boom");
+  assert.equal(res.body.entries.at(-1).text, "boom");
   assert.equal(res.body.cursor, store.cursor);
   assert.equal(res.body.timed_out, false);
   assert.equal((await json("/logs?level_min=loud")).status, 400);
@@ -119,7 +119,7 @@ test("GET /logs filters and returns a cursor; bad filters are 400", async () => 
 });
 
 test("GET /logs?wait long-polls until a matching entry lands", async () => {
-  store.clear();
+  store.erase("test");
   const cursor = store.cursor;
   const pending = json(`/logs?after=${cursor}&level_min=error&wait=5000`);
   await post("/ingest", { entries: [{ level: "info", message: "noise" }] });
@@ -136,14 +136,46 @@ test("GET /logs?wait times out cleanly", async () => {
   assert.deepEqual(res.body.entries, []);
 });
 
-test("DELETE /logs clears and /health reports", async () => {
-  await post("/ingest", { entries: [{ message: "x" }] });
-  const cleared = await json("/logs", { method: "DELETE" });
-  assert.equal(cleared.body.cleared >= 1, true);
+test("DELETE /logs erases, says who did, and /health reports", async () => {
+  store.erase("test");
+  const { cursor } = store;
+  await post("/ingest", { entries: [{ message: "x" }, { level: "error", message: "y" }] });
+  const erased = await json("/logs", { method: "DELETE" });
+  assert.deepEqual(erased.body, { cursor: store.cursor, erased: 2, errors: 1, readers: [] });
+  const { body } = await json(`/logs?after=${cursor}`);
+  assert.equal(body.count, 0);
+  assert.equal(body.erased.by, "an HTTP client");
+  assert.match(body.entries[0].text, /^erased the logs \(2 entries, 1 error\)$/);
   const health = await json("/health");
   assert.equal(health.body.ok, true);
   assert.equal(health.body.name, "tiny-log-mcp");
-  assert.equal(health.body.size, 0);
+  assert.equal(health.body.size, 1, "the marker that says so");
+});
+
+test("POST /markers marks the spot, and tells the viewer from a program", async () => {
+  const program = await post("/markers", { label: "deploy" });
+  assert.deepEqual([program.status, program.body], [200, { cursor: store.cursor }]);
+  assert.equal(store.read({ after: 0, limit: 1 }).entries.at(-1).marker, "an HTTP client");
+  // On a network address, browsers leave out Sec-Fetch-Site.
+  for (const headers of [{ "sec-fetch-site": "same-origin" }, { origin: listener.url }]) {
+    await post("/markers", { label: "started" }, headers);
+    assert.equal(store.read({ after: 0, limit: 1 }).entries.at(-1).marker, "the user");
+  }
+
+  const { cursor } = store;
+  for (const body of [{}, { label: " " }, { label: 1 }, "not json", "null"]) {
+    assert.equal((await post("/markers", body)).status, 400, JSON.stringify(body));
+  }
+  const foreign = await post("/markers", { label: "x" }, { origin: "http://evil.example" });
+  assert.equal(foreign.status, 403);
+  assert.equal(store.cursor, cursor);
+});
+
+test("an app cannot log a marker", async () => {
+  await post("/ingest", { message: "--- #1 12:00:00.000 the user: hi ---", marker: "the user" });
+  const entry = store.read({ after: 0, limit: 1 }).entries.at(-1);
+  assert.equal(entry.marker, undefined);
+  assert.deepEqual(entry.meta, { marker: "the user" });
 });
 
 test("serves the UI assets, the browser client and 404s elsewhere", async () => {
@@ -219,8 +251,8 @@ test("activity feed replays exact deliveries and can be cleared", async () => {
   assert.deepEqual(cleared.body, { cleared: 1 });
 });
 
-test("GET /events connects at once, replays, then streams entries and clears", async () => {
-  store.clear();
+test("GET /events connects at once, replays, then streams entries and erases", async () => {
+  store.erase("test");
   const empty = openFeed("/events");
   assert.match(await empty.until("event: presence"), /"monitors":0/);
   empty.close();
@@ -239,9 +271,9 @@ test("GET /events connects at once, replays, then streams entries and clears", a
   assert.doesNotMatch(marked, /delivered/);
   listener.activity.clear();
   store.add({ text: "still here" });
-  assert.doesNotMatch(await feed.until("still here"), /event: clear/);
-  store.clear();
-  await feed.until("event: clear");
+  assert.doesNotMatch(await feed.until("still here"), /event: erase/);
+  store.erase("test");
+  await feed.until("event: erase");
   feed.close();
 });
 
@@ -352,7 +384,7 @@ test("a website cannot time or trigger reads across origins", async () => {
 });
 
 test("hostile fields cannot break the reads of everything else", async () => {
-  store.clear();
+  store.erase("test");
   const deep = "[".repeat(50_000) + "]".repeat(50_000);
   const res = await post(
     "/ingest",
@@ -362,7 +394,7 @@ test("hostile fields cannot break the reads of everything else", async () => {
   assert.equal(res.body.accepted, 5);
   const { body } = await json("/logs");
   assert.equal(body.count, 5);
-  assert.equal(body.entries[0].level, "info");
+  assert.equal(body.entries[1].level, "info");
   assert.equal(body.entries.at(-1).text, "last");
 });
 
@@ -388,7 +420,7 @@ test("too many entries in one request are refused, not half stored", async () =>
 });
 
 test("JSON is recognized without a JSON content type", async () => {
-  store.clear();
+  store.erase("test");
   await post(
     "/ingest",
     { source: "web", entries: [{ level: "warn", message: "beacon" }] },
@@ -396,7 +428,7 @@ test("JSON is recognized without a JSON content type", async () => {
       "content-type": "text/plain",
     },
   );
-  const [entry] = store.read({ after: 0, limit: 1 }).entries;
+  const entry = store.read({ after: 0, limit: 1 }).entries.at(-1);
   assert.deepEqual([entry.level, entry.source, entry.text], ["warn", "web", "beacon"]);
 });
 
@@ -404,7 +436,7 @@ test("JSON is recognized without a JSON content type", async () => {
 const [major, minor] = process.versions.node.split(".").map(Number);
 const skip = (major === 22 && minor < 21) || (major === 24 && minor < 9) || major === 23;
 test("a request that offers an h2c upgrade is still ingested", { skip }, async () => {
-  store.clear();
+  store.erase("test");
   const status = await rawRequest(
     "/ingest",
     { connection: "Upgrade, HTTP2-Settings", upgrade: "h2c", "http2-settings": "AAMAAABk" },
