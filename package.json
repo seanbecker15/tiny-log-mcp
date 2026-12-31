@@ -1,6 +1,6 @@
 {
   "name": "tiny-log-mcp",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "mcpName": "io.github.seanbecker15/tiny-log-mcp",
   "description": "MCP server that lets coding agents read your app's logs while it runs. Local, in memory, filtered, zero dependencies.",
   "license": "MIT",
