@@ -214,7 +214,7 @@ export function createTools({ store, defaults = {} }) {
       },
       async handler({ logs }) {
         const current = await ensureListener();
-        return describeWiring(current.url, logs);
+        return describeWiring(current, logs);
       },
     },
     {
