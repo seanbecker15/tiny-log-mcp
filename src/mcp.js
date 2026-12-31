@@ -10,7 +10,7 @@ import {
   rejectUnknown,
 } from "./filter.js";
 import { DEFAULT_MAX_CHARS, formatEntries, formatHeader } from "./format.js";
-import { INVALID_PARAMS, RpcError, serveStdio } from "./jsonrpc.js";
+import { INVALID_PARAMS, METHOD_NOT_FOUND, RpcError, serveStdio } from "./jsonrpc.js";
 import { LEVELS } from "./levels.js";
 import { describeListener, describeWiring, INSTRUCTIONS, LOG_IMPLEMENTATIONS } from "./prompts.js";
 import { DEFAULT_HOST, DEFAULT_PORT, MAX_WAIT_MS, startServer } from "./server.js";
@@ -20,12 +20,30 @@ import { errorMessage } from "./util.js";
 const DEFAULT_TIMEOUT_MS = 50_000;
 const DEFAULT_SETTLE_MS = 500;
 const MAX_SETTLE_MS = 30_000;
-/** Newest first. The tools-only surface is the same in all of them. */
-const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/** Versions that open with `initialize`, newest first. The tools-only surface is the same in all. */
+const HANDSHAKE_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/** Versions without a handshake: every request names its version and the client's capabilities. */
+const STATELESS_VERSIONS = ["2026-07-28"];
+/** Methods the stateless versions removed. */
+const HANDSHAKE_METHODS = ["initialize", "ping"];
+/** Results that must say how long they stay fresh. Ours are fixed while the process runs. */
+const CACHEABLE_METHODS = ["server/discover", "tools/list"];
+const CACHE_HINTS = { ttlMs: 3_600_000, cacheScope: "public" };
+const META = {
+  protocolVersion: "io.modelcontextprotocol/protocolVersion",
+  clientCapabilities: "io.modelcontextprotocol/clientCapabilities",
+  clientInfo: "io.modelcontextprotocol/clientInfo",
+  serverInfo: "io.modelcontextprotocol/serverInfo",
+};
+const UNSUPPORTED_PROTOCOL_VERSION = -32022;
+
+const SERVER_INFO = { name: pkg.name, version: pkg.version };
+const CAPABILITIES = { tools: {} };
 
 /** @typedef {import("./store.js").Store} Store */
 /** @typedef {import("./server.js").Listener} Listener */
 /** @typedef {{port?: number, host?: string}} BindOptions */
+/** @typedef {import("./jsonrpc.js").Handler} Handler */
 /** @typedef {{title?: string, readOnlyHint?: boolean, destructiveHint?: boolean, idempotentHint?: boolean, openWorldHint?: boolean}} ToolAnnotations */
 /**
  * @typedef {object} Tool
@@ -314,23 +332,30 @@ export function createTools({ store, defaults = {} }) {
 /**
  * JSON-RPC method handlers implementing the MCP tools-only surface.
  * @param {ReturnType<typeof createTools>} toolset
- * @returns {Record<string, import("./jsonrpc.js").Handler>}
+ * @returns {Record<string, Handler>}
  */
 export function createHandlers({ tools, activity }) {
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
-  let clientName = "MCP client";
-  return {
+  /** @type {string | undefined} */
+  let initializedBy;
+  /** @type {Record<string, Handler>} */
+  const handlers = {
     initialize: async (params) => {
-      clientName = params.clientInfo?.name || clientName;
+      initializedBy = params.clientInfo?.name || initializedBy;
       return {
-        protocolVersion: PROTOCOL_VERSIONS.includes(params.protocolVersion)
+        protocolVersion: HANDSHAKE_VERSIONS.includes(params.protocolVersion)
           ? params.protocolVersion
-          : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: {} },
-        serverInfo: { name: pkg.name, version: pkg.version },
+          : HANDSHAKE_VERSIONS[0],
+        capabilities: CAPABILITIES,
+        serverInfo: SERVER_INFO,
         instructions: INSTRUCTIONS,
       };
     },
+    "server/discover": async () => ({
+      supportedVersions: STATELESS_VERSIONS,
+      capabilities: CAPABILITIES,
+      instructions: INSTRUCTIONS,
+    }),
     ping: async () => ({}),
     "tools/list": async () => ({
       tools: tools.map(({ name, description, inputSchema, annotations }) => ({
@@ -340,7 +365,7 @@ export function createHandlers({ tools, activity }) {
         annotations,
       })),
     }),
-    "tools/call": async ({ name, arguments: args }, { signal }) => {
+    "tools/call": async ({ name, arguments: args, _meta }, { signal }) => {
       const tool = byName.get(name);
       if (!tool)
         throw new RpcError(
@@ -363,6 +388,8 @@ export function createHandlers({ tools, activity }) {
         waiting?.close();
       }
       if (tool.readsLogs && !signal.aborted) {
+        const caller = isStateless(_meta) ? _meta[META.clientInfo]?.name : initializedBy;
+        const clientName = caller || "MCP client";
         const client = waiting ? `${clientName} · ${waiting.id}` : clientName;
         activity.deliver({
           channel: "mcp",
@@ -377,6 +404,66 @@ export function createHandlers({ tools, activity }) {
       return { content: [{ type: "text", text }], ...(error && { isError: true }) };
     },
   };
+  return Object.fromEntries(
+    Object.entries(handlers).map(([method, handler]) => [method, byVersion(method, handler)]),
+  );
+}
+
+/**
+ * Serves each request by the rules of the version it names. One that names none
+ * comes from a client that uses `initialize`, and gets what it always got.
+ * @param {string} method
+ * @param {Handler} handler
+ * @returns {Handler}
+ */
+function byVersion(method, handler) {
+  /** @type {Handler} */
+  const stateless = async (params, context) => {
+    checkMeta(params._meta ?? {});
+    if (HANDSHAKE_METHODS.includes(method)) {
+      throw new RpcError(METHOD_NOT_FOUND, `method not found: ${method}`);
+    }
+    return {
+      resultType: "complete",
+      .../** @type {object} */ (await handler(params, context)),
+      ...(CACHEABLE_METHODS.includes(method) && CACHE_HINTS),
+      _meta: { [META.serverInfo]: SERVER_INFO },
+    };
+  };
+  return (params, context) =>
+    isStateless(params._meta) || method === "server/discover"
+      ? stateless(params, context)
+      : handler(params, context);
+}
+
+/**
+ * Either required field counts, so a request with only one is refused, not guessed at.
+ * @param {unknown} meta
+ */
+function isStateless(meta) {
+  const fields = Object(meta);
+  return META.protocolVersion in fields || META.clientCapabilities in fields;
+}
+
+/**
+ * Checks the version before the rest, since a later one may require other fields.
+ * @param {Record<string, unknown>} meta
+ */
+function checkMeta(meta) {
+  const requested = meta[META.protocolVersion];
+  if (typeof requested !== "string") {
+    throw new RpcError(INVALID_PARAMS, `_meta needs ${META.protocolVersion}`);
+  }
+  if (!STATELESS_VERSIONS.includes(requested)) {
+    throw new RpcError(UNSUPPORTED_PROTOCOL_VERSION, "unsupported protocol version", {
+      supported: STATELESS_VERSIONS,
+      requested,
+    });
+  }
+  const capabilities = meta[META.clientCapabilities];
+  if (!capabilities || typeof capabilities !== "object") {
+    throw new RpcError(INVALID_PARAMS, `_meta needs ${META.clientCapabilities}`);
+  }
 }
 
 /**

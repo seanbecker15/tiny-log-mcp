@@ -4,6 +4,7 @@ import http from "node:http";
 import { createInterface } from "node:readline";
 import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import pkg from "../package.json" with { type: "json" };
 import { createActivity } from "../src/activity.js";
 import { createHandlers, createTools } from "../src/mcp.js";
 import { describeListener } from "../src/prompts.js";
@@ -47,6 +48,99 @@ test("initialize negotiates a version and carries the instructions", async () =>
   assert.match(instructions, /pipe --source api/);
   assert.match(instructions, /default loopback address/);
   assert.doesNotMatch(instructions, /0\.0\.0\.0/);
+});
+
+/** `_meta` as a 2026-07-28 client sends it with every request. */
+const stateless = (fields) => ({
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientInfo": { name: "stateless-client", version: "1" },
+  "io.modelcontextprotocol/clientCapabilities": {},
+  ...fields,
+});
+
+test("clients that initialize get the results they always got", async () => {
+  const request = (method, params) => handlers[method](params, { signal: never });
+  const versions = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+  // 2026-07-28 has no handshake, so here it is as unknown as any other version.
+  for (const asked of [...versions, "2026-07-28", "1900-01-01"]) {
+    const result = await request("initialize", { protocolVersion: asked });
+    assert.equal(result.protocolVersion, versions.includes(asked) ? asked : "2025-11-25");
+    assert.deepEqual(Object.keys(result), [
+      "protocolVersion",
+      "capabilities",
+      "serverInfo",
+      "instructions",
+    ]);
+  }
+  const _meta = { progressToken: 0 };
+  assert.deepEqual(await request("ping", { _meta }), {});
+  assert.deepEqual(Object.keys(await request("tools/list", { _meta })), ["tools"]);
+  assert.deepEqual(Object.keys(await request("tools/call", { name: "clear_logs", _meta })), [
+    "content",
+  ]);
+});
+
+test("2026-07-28: requests need no handshake and results carry the new fields", async () => {
+  const mine = session();
+  const request = (method, params) =>
+    mine.handlers[method]({ _meta: stateless(), ...params }, { signal: never });
+  const common = {
+    resultType: "complete",
+    _meta: { "io.modelcontextprotocol/serverInfo": { name: pkg.name, version: pkg.version } },
+  };
+  const cacheable = { ...common, ttlMs: 3_600_000, cacheScope: "public" };
+  const handshake = await mine.handlers.initialize(
+    { clientInfo: { name: "handshake-client" } },
+    { signal: never },
+  );
+  assert.deepEqual(await request("server/discover"), {
+    ...cacheable,
+    supportedVersions: ["2026-07-28"],
+    capabilities: { tools: {} },
+    instructions: handshake.instructions,
+  });
+  const { tools } = await mine.handlers["tools/list"]({}, { signal: never });
+  assert.deepEqual(await request("tools/list"), { ...cacheable, tools });
+
+  mine.store.add({ text: "hello" });
+  const read = await request("tools/call", { name: "read_logs" });
+  assert.deepEqual(read, { ...common, content: read.content });
+  assert.match(read.content[0].text, /hello/);
+  const failed = await request("tools/call", { name: "read_logs", arguments: { nope: 1 } });
+  assert.deepEqual(failed, { ...common, content: failed.content, isError: true });
+
+  // Who is asking comes from the request, never from an earlier one.
+  const anonymous = stateless({ "io.modelcontextprotocol/clientInfo": undefined });
+  await request("tools/call", { name: "read_logs", _meta: anonymous });
+  await mine.call("read_logs");
+  assert.deepEqual(
+    mine.toolset.activity.recent().map(({ client }) => client),
+    ["stateless-client", "stateless-client", "MCP client", "handshake-client"],
+  );
+});
+
+test("2026-07-28: a request that breaks the rules is refused, not guessed at", async () => {
+  const version = "io.modelcontextprotocol/protocolVersion";
+  const capabilities = "io.modelcontextprotocol/clientCapabilities";
+  const cases = [
+    ["server/discover", undefined, -32602],
+    ["server/discover", {}, -32602],
+    ["tools/list", stateless({ [capabilities]: undefined }), -32602],
+    ["tools/list", { [capabilities]: {} }, -32602],
+    ["tools/list", stateless({ [version]: 20260728 }), -32602],
+    ["tools/list", stateless({ [version]: "1900-01-01" }), -32022],
+    // Supported, but only after `initialize`.
+    ["tools/list", stateless({ [version]: "2025-11-25" }), -32022],
+    ["initialize", stateless(), -32601],
+    ["ping", stateless(), -32601],
+  ];
+  for (const [method, _meta, code] of cases) {
+    await assert.rejects(
+      handlers[method]({ _meta }, { signal: never }),
+      { code },
+      `${method} ${JSON.stringify(_meta)}`,
+    );
+  }
 });
 
 test("tools/list exposes the five tools with schemas and annotations", async () => {
@@ -296,16 +390,18 @@ test("stdio: listen, ingest over HTTP, read, then exit with the session", async 
   await ingest(url, { source: "api", entries: [{ level: "error", message: "boom" }] });
   assert.match(await tool("read_logs"), /ERROR api boom/);
 
-  // A cancelled wait ends without a reply.
-  send({
-    id: "wait",
-    method: "tools/call",
-    params: { name: "await_logs", arguments: { after: 1 } },
-  });
+  // A cancelled wait ends without a reply, whichever version it names.
   const waits = async () => (await (await fetch(`${url}/activity-state`)).json()).presence.waits;
-  while ((await waits()) !== 1);
-  send({ method: "notifications/cancelled", params: { requestId: "wait" } });
-  while ((await waits()) !== 0);
+  for (const _meta of [undefined, stateless()]) {
+    send({
+      id: "wait",
+      method: "tools/call",
+      params: { name: "await_logs", arguments: { after: 1 }, _meta },
+    });
+    while ((await waits()) !== 1);
+    send({ method: "notifications/cancelled", params: { requestId: "wait", _meta } });
+    while ((await waits()) !== 0);
+  }
   await request("ping");
   assert.equal(
     replies.some((reply) => reply.id === "wait"),
@@ -319,6 +415,27 @@ test("stdio: listen, ingest over HTTP, read, then exit with the session", async 
   while ((await waits()) !== 1);
   child.stdin.end();
   // Node can take over a second to shut down on a busy machine, after all of our code is done.
+  assert.equal(await within(10_000, exited, "exit"), 0);
+});
+
+test("stdio: a client can probe for 2026-07-28, use it, or fall back to initialize", async () => {
+  const { child, request, exited } = spawnServer();
+  const unknown = stateless({ "io.modelcontextprotocol/protocolVersion": "2099-01-01" });
+  assert.deepEqual((await request("server/discover", { _meta: unknown })).error, {
+    code: -32022,
+    message: "unsupported protocol version",
+    data: { supported: ["2026-07-28"], requested: "2099-01-01" },
+  });
+  const { result } = await request("server/discover", { _meta: stateless() });
+  assert.deepEqual(result.supportedVersions, ["2026-07-28"]);
+
+  const read = await request("tools/call", { name: "read_logs", _meta: stateless() });
+  assert.equal(read.result.resultType, "complete");
+
+  const legacy = await request("initialize", { protocolVersion: "2025-06-18" });
+  assert.equal(legacy.result.protocolVersion, "2025-06-18");
+  assert.deepEqual((await request("ping")).result, {});
+  child.stdin.end();
   assert.equal(await within(10_000, exited, "exit"), 0);
 });
 
