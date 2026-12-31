@@ -1,6 +1,7 @@
 name: Release
 
-# Publishes to npm via trusted publishing (OIDC) when a version tag is pushed.
+# Publishes to npm via trusted publishing (OIDC) when a version tag is pushed, then
+# lists the version in the MCP Registry once the package npm serves has been tested.
 # No npm token is stored anywhere; npmjs.com trusts this workflow file by name.
 # Each job holds only the permission it needs: dev dependencies run in `check`,
 # which can neither publish nor write to the repository.
@@ -70,3 +71,55 @@ jobs:
         run: |
           gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 ||
             gh release create "${GITHUB_REF_NAME}" --generate-notes --verify-tag
+
+  # Tests what npm serves, not the checkout. It holds no publishing rights.
+  smoke:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: jdx/mise-action@08ae2a091c038e1e05ec6f5115dc5c69d5a2a6b8 # v5.1.2
+
+      # npm can take a few minutes to serve a version it accepted.
+      - name: Install from npm
+        run: |
+          mkdir "${RUNNER_TEMP}/app" && cd "${RUNNER_TEMP}/app"
+          until npm install --ignore-scripts --prefer-online "tiny-log-mcp@${GITHUB_REF_NAME#v}"; do
+            sleep 15
+          done
+
+      - run: node .github/smoke.js "${RUNNER_TEMP}/app/node_modules/tiny-log-mcp" "${GITHUB_REF_NAME#v}"
+
+  # Lists the release in the MCP Registry, which does not follow npm by itself.
+  registry:
+    needs: smoke
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # prove to the registry that this repository owns the name
+    env:
+      # To upgrade, change both. The hash is in the release's checksums file.
+      PUBLISHER_VERSION: v1.8.63
+      PUBLISHER_SHA256: f941fe70294f400d98705b584c889d68172409eca22b392cc1e0a59eaf2ae043
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Get the registry's publisher
+        run: |
+          curl -fsSL --retry 3 -o publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${PUBLISHER_SHA256}  publisher.tar.gz" | sha256sum -c -
+          tar -xzf publisher.tar.gz mcp-publisher
+
+      # A version can be listed only once, so a re-run finds it and moves on.
+      - name: Publish the listing
+        run: |
+          name="$(jq -r '.name | @uri' server.json)"
+          if curl -fs -o /dev/null "https://registry.modelcontextprotocol.io/v0.1/servers/${name}/versions/${GITHUB_REF_NAME#v}"; then
+            echo "already listed"
+          else
+            ./mcp-publisher login github-oidc
+            ./mcp-publisher publish server.json
+          fi
