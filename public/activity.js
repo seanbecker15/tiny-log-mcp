@@ -1,83 +1,69 @@
-const list = document.getElementById("deliveries");
-const follow = document.getElementById("follow");
-const status = document.getElementById("status");
+import { clearButton, clock, connect, el, fold, follow, utc } from "./page.js";
+
 const MAX_DELIVERIES = 200;
-let connection = "connecting";
 
-document.getElementById("clear").addEventListener("click", () => {
-  fetch("/activity", { method: "DELETE" });
-});
+const list = document.getElementById("deliveries");
+const feed = follow(list);
+const clear = () => list.replaceChildren();
 
-window.addEventListener(
-  "wheel",
-  (event) => {
-    if (event.deltaY < 0) follow.checked = false;
+clearButton("/activity");
+connect("/activity-events", {
+  replay(deliveries) {
+    clear();
+    deliveries.forEach(add);
+    feed.resume();
   },
-  { passive: true },
-);
-
-const feed = new EventSource("/activity-events");
-feed.addEventListener("presence", (event) => renderPresence(JSON.parse(event.data)));
-feed.addEventListener("delivery", (event) => {
-  list.append(row(JSON.parse(event.data)));
-  while (list.children.length > MAX_DELIVERIES) list.firstElementChild.remove();
-  setStatus(connection);
-  if (follow.checked) window.scrollTo(0, document.body.scrollHeight);
-});
-feed.addEventListener("clear", () => {
-  list.replaceChildren();
-  setStatus(connection);
-});
-feed.onopen = () => setStatus("live");
-feed.onerror = () => setStatus("disconnected");
-
-follow.addEventListener("change", () => {
-  if (follow.checked) window.scrollTo(0, document.body.scrollHeight);
+  delivery(delivery) {
+    add(delivery);
+    feed.added(1);
+  },
+  clear,
 });
 
-function renderPresence(counts) {
-  document.getElementById("monitors").textContent = counts.monitors;
-  document.getElementById("monitor-label").textContent =
-    counts.monitors === 1 ? "active monitor" : "active monitors";
-  document.getElementById("streams").textContent = counts.streams;
-  document.getElementById("waits").textContent = counts.waits;
-  document.getElementById("viewers").textContent = counts.viewers;
+/** A stream delivers one entry at a time, so one stream's entries in a row share a heading. */
+function add(delivery) {
+  const { channel, client, args } = delivery;
+  const key = JSON.stringify([channel, client, args]);
+  let item = list.lastElementChild;
+  if (channel !== "stream" || item?.dataset.key !== key) {
+    item = el("li", "", heading(delivery), el("div", "payloads"));
+    item.dataset.key = key;
+    list.append(item);
+  }
+  item.lastElementChild.append(payload(delivery));
+
+  const payloads = list.getElementsByClassName("payload");
+  if (payloads.length > MAX_DELIVERIES) {
+    const group = payloads[0].parentElement;
+    (group.children.length > 1 ? payloads[0] : group.parentElement).remove();
+  }
 }
 
-function setStatus(nextConnection) {
-  connection = nextConnection;
-  status.textContent = `${connection} · ${list.children.length} deliveries`;
-  status.dataset.connection = connection;
+function heading({ ts, client, tool, args, seqs }) {
+  const time = el("a", "time", clock(ts));
+  time.title = utc(ts);
+  if (seqs.length > 0) time.href = `/#${seqs[0][0]}`;
+  const parts = Object.entries(args).map(([name, value]) => {
+    const shown = typeof value === "string" ? value : JSON.stringify(value);
+    return el("span", "arg", `${name} `, el("b", "", shown));
+  });
+  return el("div", "heading", el("strong", "", client), time, el("code", "", tool, ...parts));
 }
 
-function row(delivery) {
-  const item = document.createElement("li");
-  item.dataset.channel = delivery.channel;
-
-  const heading = document.createElement("div");
-  heading.className = "delivery-heading";
-  heading.append(
-    field(delivery.ts.slice(11, 23), "time"),
-    field(delivery.channel.toUpperCase(), "delivery-channel"),
-    field(delivery.tool, "delivery-tool"),
-    field(delivery.client, "delivery-client"),
-  );
-
-  const args = document.createElement("code");
-  args.className = "delivery-args";
-  args.textContent = Object.keys(delivery.args).length > 0 ? JSON.stringify(delivery.args) : "{}";
-
-  const payload = document.createElement("pre");
-  payload.textContent = delivery.text;
-  if (delivery.error) payload.dataset.error = "true";
-
-  item.append(heading, args, payload);
-  return item;
+function payload({ text, error }) {
+  const box = el("div", "text", ...tinted(text));
+  const block = el("div", "payload", box, ...fold(box, text, feed.pause));
+  block.toggleAttribute("data-error", error);
+  return block;
 }
 
-function field(text, className) {
-  const span = document.createElement("span");
-  span.className = className;
-  span.textContent = text;
-  return span;
+/** The text as delivered. The first line of a warning or error has its color and links to the log. */
+function tinted(text) {
+  return text.split(/^(#\d+ \S+ (?:WARN|ERROR|FATAL).*)/m).map((part, index) => {
+    if (index % 2 === 0) return part;
+    const [, seq, level] = /^#(\d+) \S+ (\w+)/.exec(part);
+    const link = el("a", level.toLowerCase(), part);
+    link.href = `/#${seq}`;
+    return link;
+  });
 }

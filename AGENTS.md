@@ -5,7 +5,7 @@ Ephemeral local log collector + MCP server. Zero runtime dependencies, Node ≥ 
 ## Commands
 
 - `pnpm install` — pnpm 11 via mise (`mise.toml`). Lifecycle scripts are disabled repo-wide; never re-enable them.
-- `pnpm test` — `node --test`, covers the store, filters, formatter, HTTP API, pipe and an MCP stdio round-trip.
+- `pnpm test` — `node --test`. One file per module, plus the CLI, the browser client and the docs.
 - `pnpm typecheck` — `tsc` over the JSDoc types in `src/` and `bin/` (no build; TypeScript + @types/node are dev-only). Keep it at zero errors.
 - `pnpm lint` / `pnpm format` — Biome (lint + format). CI runs lint, typecheck and tests on Node 22/24/26.
 - `pnpm start` — HTTP listener + web UI at http://127.0.0.1:7710 (`pnpm dev` restarts on change).
@@ -18,12 +18,13 @@ Ephemeral local log collector + MCP server. Zero runtime dependencies, Node ≥ 
 - Use SemVer. For this pre-1.0 package, use a minor bump for substantial user-facing features or
   compatibility changes and a patch bump for fixes. Never reuse or move a version tag that has
   been pushed.
-- The release convention is a version-only commit named `X.Y.Z` and a signed `vX.Y.Z` tag, with
-  the tag and `package.json` version matching exactly. `pnpm version patch|minor|major` is the
-  documented release path when starting from a clean tree; follow the existing commit/tag history.
+- A release is a version-only commit named `X.Y.Z` and a signed `vX.Y.Z` tag. The tag,
+  `package.json` and both versions in `server.json` must match exactly. `pnpm version` does not
+  update `server.json`, so change both files, commit, then tag.
 - **Pushing a `v*` tag publishes to npm.** `.github/workflows/release.yml` is triggered by the tag,
-  repeats install/lint/typecheck/test, verifies the tag against `package.json`, publishes publicly
-  through npm trusted publishing (OIDC, with provenance), and creates the GitHub release. Do not run
+  verifies it against `package.json` and `server.json`, repeats lint/typecheck/test, publishes through
+  npm trusted publishing (OIDC, with provenance) and creates the GitHub release. Each step is its own
+  job with only the permission it needs, and a failed run can be re-run. Do not run
   `npm publish` manually and do not describe npm publication as a separate action after a release
   tag is pushed.
 - A plain branch push does not publish. A release push should use `git push --follow-tags` (or push
@@ -35,21 +36,38 @@ Ephemeral local log collector + MCP server. Zero runtime dependencies, Node ≥ 
 ## Layout
 
 - `bin/tiny-log-mcp.js` — CLI: `mcp` (default), `serve`, `pipe`, `tail`.
-- `src/store.js` — ring buffer, cursor, filtered query, long-poll `wait`, subscribers.
-- `src/filter.js` — the one filter vocabulary (`after`, `level_min`, `include`, `exclude`, `source`, `limit`) shared by HTTP and MCP.
-- `src/server.js` — `node:http` routes: `/ingest`, `/logs`, `/events` (SSE), `/stream` (WebSocket, for Monitor/`tail`), `/health`, static UI + `/client.js`.
-- `src/ws.js` — minimal server-side WebSocket (handshake, text frames out, close/ping in); `src/tail.js` — `/stream` client for the CLI.
-- `src/mcp.js` — tools (`listen`, `hint`, `read_logs`, `await_logs`, `clear_logs`), the always-loaded `INSTRUCTIONS` (four opinionated wiring rules), and `recipe()` — a flat lookup keyed by the log implementation (web-only for now; recipes for more ecosystems are welcome contributions, terminal processes just pipe stdout). It answers, it does not decide: a facts→verdict engine, an options menu, and an elicitation dialog were each tried and each lost to wrong inputs or skipped prose. Keep hint a lookup.
-- `src/pipe.js` — stdin → `/ingest` (NDJSON-aware, ANSI-stripped, stack frames merged).
-- `public/` — web UI and the browser drop-in client. No build step.
+- `src/store.js` — ring buffer: `add`, `read` (one page plus its cursor), `wait`, `subscribe`, `clear`.
+- `src/filter.js` — the one filter vocabulary, shared by HTTP, `/stream`, `tail` and MCP.
+- `src/record.js` — turns any logger's JSON record into an entry; shared by `/ingest` and `pipe`.
+- `src/deadline.js` — stops a regular expression that runs too long.
+- `src/levels.js` — level names and numbers from other loggers, and the guess for plain text.
+- `src/format.js` — entries and the header line as text for agents.
+- `src/server.js` — `node:http` routes, the origin and `Host` checks, `/stream`. `src/ws.js` is the
+  server side of WebSocket.
+- `src/mcp.js` — tool schemas and handlers. `src/jsonrpc.js` is the stdio transport.
+- `src/prompts.js` — the text agents read: `INSTRUCTIONS`, what `listen` returns and the `hint` recipes.
+- `src/activity.js` — presence and the transcript of what agents received.
+- `src/pipe.js`, `src/tail.js` — the CLI's writer and reader.
+- `public/` — `index.*` is the log viewer and `activity.*` the page of what agents read. They share
+  `page.js` (feed, following, clearing, folding) and `index.css`. `core.js` draws the strip that
+  replaces the scrollbar. `client.js` is the browser drop-in. No build step.
 
 ## Rules
 
 - No runtime dependencies. Reach for Node built-ins first; a new dependency needs a reason in the PR.
 - Types live in JSDoc (`Entry`, `Filter`, `Store`, `Listener`, …). Annotate new functions; `pnpm typecheck` must stay clean.
 - Filtering is read-time only. Never drop entries at ingest — several agents may read the same buffer with different filters.
-- Keep `seq` monotonic across `clear()`; keep the waiter snapshot-then-clear order in `store.add` (see the regression test).
-- Only `/ingest` is cross-origin. Reads stay same-origin (`/stream` checks `Origin` on upgrade) so a web page cannot exfiltrate dev logs.
-- Prompt text (`INSTRUCTIONS`, tool descriptions, `hint`) is product surface: change it deliberately, from observed agent behaviour, and don't overfit it to one incident.
+- Never skip an entry silently. A page and its cursor come from one synchronous `store.read`, and
+  the header reports whatever `limit` or eviction left out. The writers (`pipe`, `client.js`) report
+  what they drop. Keep `seq` monotonic across `clear()`.
+- Reject unknown or invalid parameters. An ignored filter looks to an agent like one that worked.
+- Only `/ingest` answers other origins. Every new read route goes behind `refuseRead`, or a website
+  can read dev logs.
+- Prompt text (`src/prompts.js`, tool descriptions) is product surface: change it deliberately, from
+  observed agent behavior, and don't overfit it to one incident.
+- `hint` stays a lookup keyed by the log implementation. A verdict engine, an options menu and an
+  elicitation dialog were each tried, and each lost to wrong inputs or skipped prose. Recipes for
+  more ecosystems are welcome.
 - Every change to the tool surface needs a matching update in `test/mcp.test.js`, the README table
-  and `docs/reference.md`.
+  and `docs/reference.md`. `test/docs.test.js` checks that the reference names every tool, argument,
+  route and CLI option.

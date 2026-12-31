@@ -1,56 +1,137 @@
-import { LEVELS, levelRank } from "./levels.js";
+import { withDeadline } from "./deadline.js";
+import { LEVELS, levelNamed, levelRank } from "./levels.js";
+import { errorMessage } from "./util.js";
 
 export const DEFAULT_LIMIT = 100;
 export const MAX_LIMIT = 1000;
 
-/** Thrown when a caller supplies an unusable filter parameter. */
+/** Testing one arriving entry may not hold up the app that sent it. */
+const LIVE_MATCH_MS = 50;
+/** Shorter text cannot make a pattern slow enough to matter. */
+const LONG_TEXT = 2000;
+
+/** The filter vocabulary shared by the HTTP API, `/stream` and the MCP tools. */
+export const FILTER_KEYS = [
+  "after",
+  "before",
+  "level_min",
+  "include",
+  "exclude",
+  "source",
+  "until",
+  "limit",
+];
+
+/** Thrown when a caller supplies an unusable parameter. The message is written for the caller. */
 export class FilterError extends Error {}
 
 /**
  * @typedef {object} Filter
  * @property {number} after only entries with a greater seq
+ * @property {number} before only entries with a smaller seq
  * @property {string | null} levelMin minimum level, or null for all
- * @property {RegExp | null} include text must match
- * @property {RegExp | null} exclude text must not match
+ * @property {RegExp | null} include text or metadata must match
+ * @property {RegExp | null} exclude text and metadata must not match
  * @property {RegExp | null} source source must match
+ * @property {RegExp | null} until the entry that ends a read; see `matches`
  * @property {number} limit newest entries kept
+ * @property {boolean} stale `after` was past the cursor and was ignored
  */
 
 /**
- * Validates raw (string or typed) query parameters into a filter the store
- * understands. Shared by the HTTP API and the MCP tools so both accept exactly
- * the same vocabulary: `after`, `level_min`, `include`, `exclude`, `source`,
- * `limit`.
+ * Validates raw (string or typed) parameters into a filter the store
+ * understands. Every reader goes through here, so all accept the same words.
+ *
+ * An `after` past the cursor comes from a listener that has since restarted.
+ * Honoring it would hide everything new, so the read starts over.
  *
  * @param {Record<string, unknown>} [raw]
+ * @param {number} [cursor] the store's current cursor
  * @returns {Filter}
  */
-export function parseFilter(raw = {}) {
-  const levelMin = emptyToNull(raw.level_min);
-  if (levelMin !== null && !LEVELS.includes(levelMin)) {
+export function parseFilter(raw = {}, cursor = Number.POSITIVE_INFINITY) {
+  const level = emptyToNull(raw.level_min);
+  const levelMin = level === null ? null : levelNamed(level);
+  if (levelMin === undefined) {
     throw new FilterError(`level_min must be one of: ${LEVELS.join(", ")}`);
   }
+  const after = nonNegativeInt(raw.after, 0, "after");
+  const stale = after > cursor;
   return {
-    after: nonNegativeInt(raw.after, 0, "after"),
+    after: stale ? 0 : after,
+    before: nonNegativeInt(raw.before, Number.POSITIVE_INFINITY, "before"),
     levelMin,
     include: toRegExp(raw.include, "include"),
     exclude: toRegExp(raw.exclude, "exclude"),
     source: toRegExp(raw.source, "source"),
+    until: toRegExp(raw.until, "until"),
     limit: Math.min(nonNegativeInt(raw.limit, DEFAULT_LIMIT, "limit") || DEFAULT_LIMIT, MAX_LIMIT),
+    stale,
   };
 }
 
 /**
+ * Rejects misspelled parameters. Ignoring one would hand the caller unfiltered
+ * logs that look filtered.
+ *
+ * @param {Record<string, unknown>} raw
+ * @param {string[]} known
+ */
+export function rejectUnknown(raw, known) {
+  const unknown = Object.keys(raw).filter((key) => !known.includes(key));
+  if (unknown.length === 0) return;
+  const accepted = known.length > 0 ? `Accepted: ${known.join(", ")}` : "None are accepted";
+  throw new FilterError(`unknown parameter: ${unknown.join(", ")}. ${accepted}.`);
+}
+
+/**
+ * Whether an entry passes the filter, ignoring `limit`. An `until` match passes
+ * even when `include` or `level_min` would hide it: otherwise a watch for
+ * `include=checkout until=done` never sees the line that should end it.
+ *
  * @param {import('./store.js').Entry} entry
  * @param {Filter} filter
- * @returns {boolean} whether the entry passes the filter (ignoring `after` and `limit`).
+ * @returns {boolean}
  */
-export function matches(entry, { levelMin, include, exclude, source }) {
-  if (levelMin && levelRank(entry.level) < levelRank(levelMin)) return false;
-  if (source && !source.test(entry.source ?? "")) return false;
-  if (include && !include.test(entry.text)) return false;
-  if (exclude?.test(entry.text)) return false;
-  return true;
+export function matches(entry, filter) {
+  if (entry.seq <= filter.after || entry.seq >= filter.before) return false;
+  if (filter.source && !filter.source.test(entry.source ?? "")) return false;
+  if (filter.exclude && hits(filter.exclude, entry)) return false;
+  if (endsRead(entry, filter)) return true;
+  if (filter.levelMin && levelRank(entry.level) < levelRank(filter.levelMin)) return false;
+  return !filter.include || hits(filter.include, entry);
+}
+
+/**
+ * Judges an entry as it arrives. One that takes too long to test counts as a
+ * match: showing it is better than hiding it.
+ *
+ * @param {import('./store.js').Entry} entry
+ * @param {Filter} filter
+ * @returns {{matched: boolean, ended: boolean}} `ended` when it is the `until` match
+ */
+export function judge(entry, filter) {
+  const run = () => {
+    const matched = matches(entry, filter);
+    return { matched, ended: matched && endsRead(entry, filter) };
+  };
+  if (entry.text.length < LONG_TEXT && !entry.meta) return run();
+  try {
+    return withDeadline(LIVE_MATCH_MS, run);
+  } catch {
+    return { matched: true, ended: false };
+  }
+}
+
+/** @param {import('./store.js').Entry} entry @param {Filter} filter @returns {boolean} */
+export function endsRead(entry, { until }) {
+  return until !== null && until !== undefined && hits(until, entry);
+}
+
+/** Tests what a reader sees: the text, or the metadata printed below it. */
+/** @param {RegExp} pattern @param {import('./store.js').Entry} entry @returns {boolean} */
+function hits(pattern, { text, meta }) {
+  return pattern.test(text) || (meta !== undefined && pattern.test(JSON.stringify(meta)));
 }
 
 /** @param {unknown} value @returns {string | null} */
@@ -58,23 +139,22 @@ function emptyToNull(value) {
   return value === undefined || value === null || value === "" ? null : String(value);
 }
 
-/**
- * Case-insensitive RegExp from user input, or null when empty.
- * @param {unknown} value @param {string} name @returns {RegExp | null}
- * @throws {FilterError}
- */
-export function toRegExp(value, name) {
+/** Case-insensitive RegExp from user input, or null when empty. */
+/** @param {unknown} value @param {string} name @returns {RegExp | null} */
+function toRegExp(value, name) {
   const pattern = emptyToNull(value);
   if (pattern === null) return null;
   try {
-    return new RegExp(pattern, "i");
-  } catch {
-    throw new FilterError(`${name} is not a valid regular expression: ${pattern}`);
+    // Python's inline flag is a syntax error here, and matching ignores case anyway.
+    return new RegExp(pattern.replace(/^\(\?i\)/, ""), "i");
+  } catch (err) {
+    const reason = errorMessage(err).split(": ").at(-1);
+    throw new FilterError(`${name} is not a valid regular expression (${reason}): ${pattern}`);
   }
 }
 
 /** @param {unknown} value @param {number} fallback @param {string} name @returns {number} */
-function nonNegativeInt(value, fallback, name) {
+export function nonNegativeInt(value, fallback, name) {
   if (value === undefined || value === null || value === "") return fallback;
   const n = Number(value);
   if (!Number.isInteger(n) || n < 0) {

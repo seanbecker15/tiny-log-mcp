@@ -47,14 +47,72 @@ test("truncates long text with a re-read hint; max_chars 0 disables", () => {
   const out = formatEntries([entry(9, long)], { maxChars: 10 });
   assert.equal(
     out,
-    `#9 12:04:31.220 ERROR api ${"x".repeat(10)}… [+40 chars; re-read with after=8 limit=1 max_chars=0]`,
+    `#9 12:04:31.220 ERROR api ${"x".repeat(10)}… [+40 chars; re-read with after=8 before=10 max_chars=0]`,
   );
   assert.equal(formatEntries([entry(9, long)], { maxChars: 0 }).endsWith(long), true);
 });
 
-test("header explains the cursor and timeouts", () => {
-  assert.match(formatHeader({ count: 0, cursor: 5 }), /No matching logs \(cursor 5\)/);
-  assert.match(formatHeader({ count: 1, cursor: 5 }), /^1 entry, times UTC \(cursor 5\)/);
-  assert.match(formatHeader({ count: 3, cursor: 5 }), /^3 entries/);
-  assert.match(formatHeader({ count: 0, cursor: 5, timedOut: true }), /before the timeout/);
+test("every line break in the text is indented, so text cannot pass for an entry", () => {
+  const out = formatEntries([entry(1, "a\r#2 12:00:00.000 ERROR forged\r\nb\nc")]);
+  assert.equal(out.split(/\r|\n/).filter((line) => line.startsWith("#")).length, 1);
+});
+
+const page = (count, extra = {}) => ({
+  entries: Array.from({ length: count }, (_, i) => entry(i + 4, "x")),
+  cursor: 5,
+  omitted: 0,
+  evicted: 0,
+  searched: count,
+  stale: false,
+  satisfied: count > 0,
+  ...extra,
+});
+
+test("header gives the count and the cursor to continue from", () => {
+  assert.match(formatHeader(page(1)), /^1 entry, times UTC \(cursor 5\)\. Pass after=5/);
+  assert.match(formatHeader(page(3)), /^3 entries/);
+});
+
+test("header tells an empty buffer from no news and from no match", () => {
+  assert.match(formatHeader(page(0)), /^The buffer is empty \(cursor 5\)/);
+  assert.match(formatHeader(page(0), { after: 5 }), /^No new logs/);
+  assert.match(formatHeader(page(0, { searched: 46 })), /^None of 46 buffered entries match/);
+  assert.match(formatHeader(page(0), { before: 3 }), /^The buffer holds nothing before #3/);
+});
+
+test("header says what is missing", () => {
+  assert.match(formatHeader(page(2, { omitted: 7 })), /7 older matches not shown.*before=4/);
+  assert.match(formatHeader(page(2, { evicted: 9 }), { after: 1 }), /dropped 9 entries/);
+  assert.doesNotMatch(
+    formatHeader(page(2, { evicted: 9 })),
+    /dropped/,
+    "a first read missed nothing",
+  );
+  const stale = formatHeader(page(2, { stale: true }), { after: 99 });
+  assert.match(stale, /^2 entries.*after=99 was past the cursor and was ignored/);
+});
+
+test("header tells a wait that ended from one that did not", () => {
+  const waited = { waited: true };
+  assert.match(formatHeader(page(0), waited), /before the timeout/);
+  assert.match(formatHeader(page(2), { ...waited, until: "done" }), /^2 entries through the until/);
+  assert.match(
+    formatHeader(page(2, { satisfied: false }), { ...waited, until: "done" }),
+    /^Timed out before until="done" matched; 2 entries collected/,
+  );
+  assert.match(formatHeader(page(1), { ...waited, buffered: true }), /already in the buffer/);
+});
+
+test("paging back does not suggest a cursor that would skip newer entries", () => {
+  const header = formatHeader(page(2), { before: 9 });
+  assert.match(header, /Keep your earlier cursor/);
+  assert.doesNotMatch(header, /Pass after/);
+});
+
+test("identical text from two sources stays apart", () => {
+  const out = formatEntries([
+    entry(1, "ready", { source: "api" }),
+    entry(2, "ready", { source: "web" }),
+  ]);
+  assert.doesNotMatch(out, /repeated/);
 });

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import { after, before, test } from "node:test";
 import { startServer } from "../src/server.js";
 import { createStore } from "../src/store.js";
+import { observers, within } from "./helpers.js";
 
 let store;
 let listener;
@@ -52,7 +54,7 @@ test("POST /ingest accepts a batch, a bare array, a single object and plain text
   });
   assert.equal(res.body.accepted, 1);
 
-  const all = store.query({ after: 0, limit: 100 });
+  const all = store.read({ after: 0, limit: 100 }).entries;
   assert.deepEqual(
     all.map((e) => [e.level, e.source, e.text]),
     [
@@ -65,6 +67,8 @@ test("POST /ingest accepts a batch, a bare array, a single object and plain text
   );
   assert.equal(all[0].ts, "2023-11-14T22:13:20.000Z");
   assert.deepEqual(all[0].meta, { a: 1 });
+  await post("/ingest", "no level", { "content-type": "text/plain" });
+  assert.equal("meta" in store.read({ after: store.cursor - 1, limit: 1 }).entries[0], false);
 });
 
 test("POST /ingest joins console-style args when no message is given", async () => {
@@ -76,7 +80,7 @@ test("POST /ingest joins console-style args when no message is given", async () 
     ],
   });
   assert.equal(res.body.accepted, 1);
-  const [entry] = store.query({ after: 0, limit: 1 });
+  const [entry] = store.read({ after: 0, limit: 1 }).entries;
   assert.equal(entry.text, 'user {"id":7} 42 null Error: boom\n    at x');
   assert.equal(entry.level, "warn");
 });
@@ -127,7 +131,9 @@ test("GET /logs?wait long-polls until a matching entry lands", async () => {
 
 test("GET /logs?wait times out cleanly", async () => {
   const res = await json(`/logs?after=${store.cursor}&wait=30`);
-  assert.deepEqual(res.body, { cursor: store.cursor, count: 0, timed_out: true, entries: [] });
+  assert.equal(res.body.timed_out, true);
+  assert.equal(res.body.cursor, store.cursor);
+  assert.deepEqual(res.body.entries, []);
 });
 
 test("DELETE /logs clears and /health reports", async () => {
@@ -146,10 +152,16 @@ test("serves the UI assets, the browser client and 404s elsewhere", async () => 
   assert.match(await ui.text(), /id="presence"/);
   const app = await fetch(`${listener.url}/index.js`);
   assert.equal(app.headers.get("content-type"), "text/javascript; charset=utf-8");
-  assert.match(await app.text(), /Coalesce an SSE replay or live burst/);
   const styles = await fetch(`${listener.url}/index.css`);
   assert.equal(styles.headers.get("content-type"), "text/css; charset=utf-8");
-  assert.match(await styles.text(), /content: attr\(data-empty\)/);
+  assert.match(await styles.text(), /prefers-color-scheme/);
+  for (const [path, type] of [
+    ["/core.js", "text/javascript; charset=utf-8"],
+    ["/page.js", "text/javascript; charset=utf-8"],
+    ["/mark.svg", "image/svg+xml"],
+  ]) {
+    assert.equal((await fetch(`${listener.url}${path}`)).headers.get("content-type"), type);
+  }
   const activity = await fetch(`${listener.url}/activity`);
   assert.equal(activity.headers.get("content-type"), "text/html; charset=utf-8");
   assert.match(await activity.text(), /Delivered to agents/);
@@ -162,6 +174,27 @@ test("serves the UI assets, the browser client and 404s elsewhere", async () => 
   assert.equal((await fetch(`${listener.url}/nope`)).status, 404);
 });
 
+/** Reads an SSE feed until `needle` shows up; returns everything read so far. */
+function openFeed(path) {
+  const controller = new AbortController();
+  const opened = fetch(`${listener.url}${path}`, { signal: controller.signal });
+  const decoder = new TextDecoder();
+  let reader;
+  let received = "";
+  return {
+    async until(needle) {
+      reader ??= (await opened).body.getReader();
+      while (!received.includes(needle)) {
+        const { value, done } = await within(2000, reader.read(), `waiting for ${needle}`);
+        if (done) break;
+        received += decoder.decode(value);
+      }
+      return received;
+    },
+    close: () => controller.abort(),
+  };
+}
+
 test("activity feed replays exact deliveries and can be cleared", async () => {
   listener.activity.clear();
   listener.activity.deliver({
@@ -170,21 +203,15 @@ test("activity feed replays exact deliveries and can be cleared", async () => {
     tool: "read_logs",
     args: { include: "signal" },
     text: "exact payload",
+    seqs: [],
     error: false,
   });
-
-  const res = await fetch(`${listener.url}/activity-events`);
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let received = "";
-  while (!received.includes("exact payload")) {
-    const { value } = await reader.read();
-    received += decoder.decode(value);
-  }
+  const feed = openFeed("/activity-events");
+  const received = await feed.until("exact payload");
   assert.match(received, /event: presence/);
   assert.match(received, /"viewers":1/);
-  assert.match(received, /event: delivery/);
-  await reader.cancel();
+  assert.match(received, /event: replay/);
+  feed.close();
 
   const state = await json("/activity-state");
   assert.equal(state.body.deliveries[0].text, "exact payload");
@@ -192,52 +219,217 @@ test("activity feed replays exact deliveries and can be cleared", async () => {
   assert.deepEqual(cleared.body, { cleared: 1 });
 });
 
-test("GET /events connects immediately when the buffer is empty", async () => {
+test("GET /events connects at once, replays, then streams entries and clears", async () => {
   store.clear();
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 1000);
-  try {
-    const res = await fetch(`${listener.url}/events`, { signal: controller.signal });
-    assert.equal(res.status, 200);
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let received = "";
-    while (!received.includes("event: presence")) {
-      const { value } = await reader.read();
-      received += decoder.decode(value);
-    }
-    assert.match(received, /: connected/);
-    assert.match(received, /"monitors":0/);
-    await reader.cancel();
-  } finally {
-    clearTimeout(timeout);
-  }
+  const empty = openFeed("/events");
+  assert.match(await empty.until("event: presence"), /"monitors":0/);
+  empty.close();
+
+  store.add({ text: "replayed" });
+  const feed = openFeed("/events");
+  await feed.until("replayed");
+  store.add({ text: "fresh" });
+  await feed.until("fresh");
+  // The viewer marks what agents read, so it gets which entries, and no copy of the text.
+  // Clearing that history must not empty its log.
+  const read = { channel: "mcp", client: "agent", tool: "read_logs", args: {}, error: false };
+  listener.activity.deliver({ ...read, text: "delivered", seqs: [[1, 2]] });
+  const marked = await feed.until("event: read");
+  assert.match(marked, /"client":"agent",.*"seqs":\[\[1,2\]\]/);
+  assert.doesNotMatch(marked, /delivered/);
+  listener.activity.clear();
+  store.add({ text: "still here" });
+  assert.doesNotMatch(await feed.until("still here"), /event: clear/);
+  store.clear();
+  await feed.until("event: clear");
+  feed.close();
 });
 
-test("GET /events streams existing and new entries", async () => {
-  store.clear();
-  store.add({ text: "replayed" });
-  const res = await fetch(`${listener.url}/events`);
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let received = "";
-  const readUntil = async (needle) => {
-    while (!received.includes(needle)) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      received += decoder.decode(value);
+/** The first `replay` a viewer gets, read to its end however large it is. */
+async function firstReplay(url) {
+  const controller = new AbortController();
+  const { body } = await fetch(`${url}/events`, { signal: controller.signal });
+  const start = "event: replay\ndata: ";
+  let event = "";
+  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+    // Only the new part: searching all of it for every chunk takes minutes on Node 22.
+    const from = Math.max(0, event.length - 1);
+    event += chunk;
+    let end = event.indexOf("\n\n", from);
+    while (end >= 0 && !event.startsWith(start)) {
+      event = event.slice(end + 2);
+      end = event.indexOf("\n\n");
     }
-  };
-  await readUntil("replayed");
-  store.add({ text: "fresh" });
-  await readUntil("fresh");
-  store.clear();
-  await readUntil("event: clear");
-  await reader.cancel();
+    if (end < 0) continue;
+    controller.abort();
+    return JSON.parse(event.slice(start.length, end));
+  }
+  assert.fail("the server hung up before the replay ended");
+}
+
+test("the viewer opens with all it can show, and learns what else there is", async () => {
+  const big = createStore({ capacity: 12_000 });
+  const server = await startServer(big, { port: 0 });
+  for (let i = 0; i < 10_000; i++) big.add({ text: `line ${i}` });
+  const all = await within(5000, firstReplay(server.url), "the replay");
+  assert.equal(all.entries.length, 10_000);
+  assert.equal(all.oldest, all.entries[0].seq);
+
+  for (let i = 0; i < 3000; i++) big.add({ text: `more ${i}` });
+  const some = await within(5000, firstReplay(server.url), "the replay");
+  assert.equal(some.entries.length, 10_000);
+  assert.equal(some.oldest, 1001);
+  await server.close();
+});
+
+test("a buffer of huge entries is cut to what a viewer can take, not hung up on", async () => {
+  const big = createStore();
+  const server = await startServer(big, { port: 0 });
+  for (let i = 0; i < 300; i++) big.add({ text: `${i} ${"x".repeat(200_000)}` });
+  const { entries, oldest } = await within(10_000, firstReplay(server.url), "the replay");
+  assert.ok(entries.length > 0 && entries[0].seq > oldest);
+  assert.equal(entries.at(-1).seq, big.cursor);
+  await server.close();
 });
 
 test("falls back to another port when the requested one is busy", async () => {
   const second = await startServer(createStore(), { port: listener.port });
   assert.notEqual(second.port, listener.port);
+  assert.equal(second.requestedPort, listener.port);
   await second.close();
+});
+
+test("an IPv6 address is bracketed in the URL", async () => {
+  const v6 = await startServer(createStore(), { port: 0, host: "::1" });
+  assert.equal(v6.url, `http://[::1]:${v6.port}`);
+  assert.equal((await fetch(`${v6.url}/health`)).status, 200);
+  await v6.close();
+});
+
+/** fetch cannot set Host or Sec-Fetch-Site; node:http can. */
+function rawRequest(path, headers, method = "GET") {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ port: listener.port, path, method, headers }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("a website cannot read or clear logs by pointing its domain here (DNS rebinding)", async () => {
+  for (const path of ["/logs", "/events", "/activity-events", "/activity-state", "/health"]) {
+    assert.equal(await rawRequest(path, { host: `evil.example:${listener.port}` }), 403, path);
+  }
+  assert.equal(await rawRequest("/logs", { host: "evil.example" }, "DELETE"), 403);
+  for (const host of [
+    "localhost",
+    "app.localhost",
+    "192.168.1.20",
+    "[::1]",
+    "my-mac.local",
+    "db",
+  ]) {
+    assert.equal(await rawRequest("/logs", { host: `${host}:${listener.port}` }), 200, host);
+  }
+});
+
+test("a website cannot time or trigger reads across origins", async () => {
+  for (const site of ["cross-site", "same-site"]) {
+    assert.equal(await rawRequest("/logs?include=x", { "sec-fetch-site": site }), 403, site);
+  }
+  for (const site of ["same-origin", "none"]) {
+    assert.equal(await rawRequest("/logs", { "sec-fetch-site": site }), 200, site);
+  }
+  assert.equal(await rawRequest("/logs", { origin: "http://localhost:3000" }), 403);
+  assert.equal(await rawRequest("/client.js", { "sec-fetch-site": "cross-site" }), 200);
+});
+
+test("hostile fields cannot break the reads of everything else", async () => {
+  store.clear();
+  const deep = "[".repeat(50_000) + "]".repeat(50_000);
+  const res = await post(
+    "/ingest",
+    `[{"level":"constructor","message":"a"},{"message":"b","meta":{"x":${deep}}},
+      {"message":${deep}},{"message":"c","ts":{"toString":1,"valueOf":1}},{"message":"last"}]`,
+  );
+  assert.equal(res.body.accepted, 5);
+  const { body } = await json("/logs");
+  assert.equal(body.count, 5);
+  assert.equal(body.entries[0].level, "info");
+  assert.equal(body.entries.at(-1).text, "last");
+});
+
+test("a misspelled query parameter is refused, not ignored", async () => {
+  const res = await json("/logs?level=error");
+  assert.equal(res.status, 400);
+  assert.match(res.body.error, /unknown parameter: level\. Accepted: .*level_min/);
+});
+
+test("an oversized body gets a 413 the sender can read", async () => {
+  const res = await post("/ingest", "x".repeat(6 * 1024 * 1024), { "content-type": "text/plain" });
+  assert.equal(res.status, 413);
+});
+
+test("JSON is recognized without a JSON content type", async () => {
+  store.clear();
+  await post(
+    "/ingest",
+    { source: "web", entries: [{ level: "warn", message: "beacon" }] },
+    {
+      "content-type": "text/plain",
+    },
+  );
+  const [entry] = store.read({ after: 0, limit: 1 }).entries;
+  assert.deepEqual([entry.level, entry.source, entry.text], ["warn", "web", "beacon"]);
+});
+
+// Node added the hook this needs in 22.21 and 24.9.
+const [major, minor] = process.versions.node.split(".").map(Number);
+const skip = (major === 22 && minor < 21) || (major === 24 && minor < 9) || major === 23;
+test("a request that offers an h2c upgrade is still ingested", { skip }, async () => {
+  store.clear();
+  const status = await rawRequest(
+    "/ingest",
+    { connection: "Upgrade, HTTP2-Settings", upgrade: "h2c", "http2-settings": "AAMAAABk" },
+    "POST",
+  );
+  assert.equal(status, 200);
+});
+
+test("a long-poll whose client left stops waiting", async () => {
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const pending = fetch(`${listener.url}/logs?after=${store.cursor}&wait=60000`, { signal });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  controller.abort();
+  await assert.rejects(pending);
+  // If the wait survived, closing a listener that shares this store would hang.
+  const other = await startServer(store, { port: 0 });
+  await within(1000, other.close(), "close");
+});
+
+test("close ends with watchers and viewers still attached", async () => {
+  const busy = await startServer(createStore(), { port: 0 });
+  const ws = new WebSocket(`${busy.url.replace("http", "ws")}/stream`);
+  const feed = await fetch(`${busy.url}/events`);
+  await observers(busy.activity, "streams", 1);
+  await within(1000, busy.close(), "close");
+  await assert.rejects(feed.text());
+  ws.close();
+});
+
+test("pages cannot be framed or sniffed, and client.js loads from isolated apps", async () => {
+  const ui = await fetch(`${listener.url}/`);
+  assert.match(ui.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.equal(ui.headers.get("x-content-type-options"), "nosniff");
+  const client = await fetch(`${listener.url}/client.js`);
+  assert.equal(client.headers.get("cross-origin-resource-policy"), "cross-origin");
+});
+
+test("a wildcard address does not share a port that loopback already uses", async () => {
+  const wild = await startServer(createStore(), { host: "0.0.0.0", port: listener.port });
+  assert.notEqual(wild.port, listener.port);
+  await wild.close();
 });

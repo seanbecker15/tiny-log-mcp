@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { Writable } from "node:stream";
-import { after, before, test } from "node:test";
+import net from "node:net";
+import { after, afterEach, before, test } from "node:test";
 import { startServer } from "../src/server.js";
 import { createStore } from "../src/store.js";
 import { runTail } from "../src/tail.js";
+import { collector, observers, within } from "./helpers.js";
 
 let store;
 let listener;
@@ -12,6 +13,8 @@ before(async () => {
   listener = await startServer(store, { port: 0 });
 });
 after(() => listener.close());
+// A socket still closing would pass for the next test's connection.
+afterEach(() => within(2000, observers(listener.activity, "streams", 0), "closing sockets"));
 
 const wsUrl = (query) =>
   `${listener.url.replace(/^http/, "ws")}/stream?${new URLSearchParams(query)}`;
@@ -42,9 +45,19 @@ function collect(query, count, { origin } = {}) {
   });
 }
 
+test("/stream starts over when `after` comes from before a restart", async () => {
+  store.add({ text: "seen after the restart" });
+  const { frames, ws } = await collect(
+    { after: store.cursor + 100, include: "after the restart" },
+    1,
+  );
+  assert.match(frames[0], /seen after the restart/);
+  ws.close();
+});
+
 test("/stream pushes one frame per matching entry as it arrives", async () => {
   const pending = collect({ include: "sig", level_min: "info" }, 2);
-  await new Promise((r) => setTimeout(r, 50));
+  await observers(listener.activity, "streams", 1);
   store.add({ text: "noise" });
   store.add({ text: "signal 1", level: "warn", source: "web" });
   store.add({ text: "debug sig", level: "debug" });
@@ -59,7 +72,7 @@ test("/stream pushes one frame per matching entry as it arrives", async () => {
 test("/stream reports an active monitor and records the exact delivered frame", async () => {
   listener.activity.clear();
   const pending = collect({ include: "observed" }, 1);
-  await new Promise((r) => setTimeout(r, 50));
+  await observers(listener.activity, "streams", 1);
   let state = await fetch(`${listener.url}/activity-state`).then((r) => r.json());
   assert.equal(state.presence.streams, 1);
   assert.equal(state.presence.monitors, 1);
@@ -71,7 +84,7 @@ test("/stream reports an active monitor and records the exact delivered frame", 
   assert.equal(state.deliveries.at(-1).text, frames[0]);
 
   ws.close();
-  await new Promise((r) => setTimeout(r, 20));
+  await observers(listener.activity, "streams", 0);
   state = await fetch(`${listener.url}/activity-state`).then((r) => r.json());
   assert.equal(state.presence.streams, 0);
 });
@@ -82,7 +95,7 @@ test("/stream replays from `after` and closes itself on `until`", async () => {
   store.add({ text: "step 2" });
   const result = await (async () => {
     const pending = collect({ after: String(first.seq - 1), until: "done", format: "json" }, 99);
-    await new Promise((r) => setTimeout(r, 50));
+    await observers(listener.activity, "streams", 1);
     store.add({ text: "all done" });
     return pending;
   })();
@@ -111,34 +124,91 @@ test("/stream refuses cross-origin browsers and bad filters, allows same-origin"
   assert.equal(notFound, "refused");
 });
 
+test("/stream frames arrive intact at every WebSocket length encoding", async () => {
+  store.clear();
+  const texts = [10, 125, 126, 5000, 65_535, 65_536, 200_000].map((n) => "é".repeat(n));
+  const first = store.cursor;
+  for (const text of texts) store.add({ text });
+  const { frames, ws } = await collect({ after: String(first), format: "json" }, texts.length);
+  assert.deepEqual(
+    frames.map((frame) => JSON.parse(frame).text),
+    texts,
+  );
+  ws.close();
+});
+
+test("/stream ends on until even when include hides that line", async () => {
+  const pending = collect({ include: "step", until: "finished" }, 99);
+  await observers(listener.activity, "streams", 1);
+  store.add({ text: "step 1" });
+  store.add({ text: "finished" });
+  const { frames, code } = await pending;
+  assert.equal(code, 1000);
+  assert.equal(frames.length, 2);
+});
+
+/** Sends a raw upgrade request and resolves with the first bytes of the answer. */
+function upgrade(path, host = "localhost") {
+  return new Promise((resolve) => {
+    const socket = net.connect(listener.port, "127.0.0.1", () =>
+      socket.write(
+        `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n` +
+          `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`,
+      ),
+    );
+    socket.on("error", () => {});
+    socket.once("data", (data) => resolve({ socket, head: data.toString() }));
+  });
+}
+
+test("a malformed upgrade is refused without taking the process down", async () => {
+  assert.match((await upgrade("//")).head, /^HTTP\/1\.1 4\d\d/);
+  assert.match((await upgrade("/stream?levl=error")).head, /unknown parameter: levl/);
+  const rebound = await upgrade("/stream", "evil.example");
+  assert.match(rebound.head, /^HTTP\/1\.1 403/);
+  assert.equal((await fetch(`${listener.url}/health`)).status, 200);
+});
+
+test("a client that floods or half-closes its socket is dropped", async () => {
+  const flood = await upgrade("/stream");
+  const closed = new Promise((resolve) => flood.socket.once("close", resolve));
+  const header = Buffer.from([0x81, 0xff, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  flood.socket.write(Buffer.concat([header, Buffer.alloc(100_000)]));
+  await within(1000, closed, "dropping a flood");
+
+  const half = await upgrade("/stream");
+  const ended = new Promise((resolve) => half.socket.once("close", resolve));
+  half.socket.end();
+  await within(1000, ended, "closing a half-open socket");
+  await within(1000, observers(listener.activity, "streams", 0), "presence");
+});
+
 test("runTail prints frames and resolves when until closes the stream", async () => {
   store.clear();
-  const lines = [];
-  const output = new Writable({
-    write(chunk, _enc, cb) {
-      lines.push(chunk.toString());
-      cb();
-    },
-  });
+  const output = collector();
   const pending = runTail({
     url: listener.url,
     query: { include: "TL", until: "finished" },
-    output,
+    output: output.stream,
   });
-  await new Promise((r) => setTimeout(r, 50));
+  await observers(listener.activity, "streams", 1);
   store.add({ text: "[TL] one" });
   store.add({ text: "other" });
   store.add({ text: "[TL] finished" });
-  const code = await pending;
-  assert.equal(code, 1000);
-  assert.equal(lines.length, 2);
-  assert.match(lines[0], /\[TL\] one\n$/);
-  assert.match(lines[1], /\[TL\] finished\n$/);
+  assert.equal(await pending, true);
+  assert.match(output.text(), /^.*\[TL\] one\n.*\[TL\] finished\n$/);
 });
 
-test("runTail rejects when nothing is listening", async () => {
+test("runTail blames the right thing", async () => {
+  const output = collector().stream;
+  await assert.rejects(runTail({ url: "127.0.0.1:1", output }), /cannot connect/);
   await assert.rejects(
-    runTail({ url: "http://127.0.0.1:1", output: new Writable({ write: (_c, _e, cb) => cb() }) }),
-    /cannot connect/,
+    runTail({ url: listener.url, query: { include: "(" }, output }),
+    /include is/,
   );
+  await assert.rejects(
+    runTail({ url: listener.url, query: { max_chars: "x" }, output }),
+    /max_chars/,
+  );
+  await assert.rejects(runTail({ url: "http://", output }), /not a listener URL/);
 });

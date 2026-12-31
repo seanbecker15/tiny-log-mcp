@@ -3,32 +3,34 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Agent activity · tiny-log-mcp</title>
+    <title>Agents · tiny-log</title>
+    <link rel="icon" href="/mark.svg" />
     <link rel="stylesheet" href="/index.css" />
   </head>
-  <body class="activity-page">
+  <body>
     <header>
-      <strong>tiny-log-mcp / activity</strong>
-      <a class="nav-link" href="/">logs</a>
-      <label class="follow"><input id="follow" type="checkbox" checked /> follow</label>
-      <button id="clear" type="button">clear transcript</button>
-      <span id="status" aria-live="polite">connecting</span>
+      <svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><use href="/mark.svg#log" /></svg>
+      <span id="connection" role="status"></span>
+      <nav>
+        <a href="/">Logs</a>
+        <a id="presence" href="/activity" aria-current="page">Agents</a>
+      </nav>
+      <p id="watching"></p>
+      <button id="clear" type="button" aria-label="Clear this history" title="Clear this history" data-confirm="Clear history">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9M6.6 7v4M9.4 7v4" /></svg>
+        <span></span>
+      </button>
     </header>
-    <main class="activity-main">
-      <section class="activity-summary" aria-label="Current observers">
-        <p><strong id="monitors">0</strong> <span id="monitor-label">active monitors</span></p>
-        <dl>
-          <div><dt>stream</dt><dd id="streams">0</dd></div>
-          <div><dt>waiting</dt><dd id="waits">0</dd></div>
-          <div><dt>viewing UI</dt><dd id="viewers">0</dd></div>
-        </dl>
+    <button id="newest" type="button" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v11M3.5 9 8 13.5 12.5 9" /></svg>
+    </button>
+    <main>
+      <ol id="deliveries" aria-label="Delivered to agents"></ol>
+      <section class="empty">
+        <svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><use href="/mark.svg#log" /></svg>
+        <p>No agent has read yet</p>
       </section>
-      <div class="activity-heading">
-        <strong>Delivered to agents</strong>
-        <span>exact MCP and stream payloads · memory only</span>
-      </div>
-      <ol id="deliveries" class="deliveries" data-empty="No agent deliveries yet."></ol>
     </main>
-    <script src="/activity.js"></script>
+    <script type="module" src="/activity.js"></script>
   </body>
 </html>

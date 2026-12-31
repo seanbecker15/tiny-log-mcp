@@ -1,50 +1,45 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import pkg from "../package.json" with { type: "json" };
-import { createActivity } from "./activity.js";
-import { FilterError, MAX_LIMIT, parseFilter, toRegExp } from "./filter.js";
+import { createActivity, seqRanges } from "./activity.js";
+import { DEFAULT_LIMIT, MAX_LIMIT, nonNegativeInt, parseFilter, rejectUnknown } from "./filter.js";
 import { DEFAULT_MAX_CHARS, formatEntries, formatHeader } from "./format.js";
 import { INVALID_PARAMS, RpcError, serveStdio } from "./jsonrpc.js";
 import { LEVELS } from "./levels.js";
-import { DEFAULT_HOST, DEFAULT_PORT, lanAddresses, MAX_WAIT_MS, startServer } from "./server.js";
+import { describeListener, describeWiring, INSTRUCTIONS, LOG_IMPLEMENTATIONS } from "./prompts.js";
+import { DEFAULT_HOST, DEFAULT_PORT, MAX_WAIT_MS, startServer } from "./server.js";
 import { errorMessage } from "./util.js";
 
-const DEFAULT_TIMEOUT_MS = 60_000;
+/** Under Codex's 60-second limit on tool calls, so a wait ends with an answer there too. */
+const DEFAULT_TIMEOUT_MS = 50_000;
 const DEFAULT_SETTLE_MS = 500;
 const MAX_SETTLE_MS = 30_000;
+/** Newest first. The tools-only surface is the same in all of them. */
+const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /** @typedef {import("./store.js").Store} Store */
-/** @typedef {import("./store.js").Entry} Entry */
 /** @typedef {import("./server.js").Listener} Listener */
 /** @typedef {{port?: number, host?: string}} BindOptions */
 /** @typedef {{title?: string, readOnlyHint?: boolean, destructiveHint?: boolean, idempotentHint?: boolean, openWorldHint?: boolean}} ToolAnnotations */
-/** @typedef {{name: string, description: string, inputSchema: object, annotations: ToolAnnotations, handler: (args: Record<string, any>) => Promise<string>}} Tool */
-
-export const LOG_IMPLEMENTATIONS = ["wrapper", "native", "none"];
-
-export const INSTRUCTIONS = `tiny-log-mcp collects logs from the app under development into a buffer you can read or watch. Reach for it whenever you need to see what the app printed instead of asking the user to paste console output.
-
-Whenever you call \`listen\`, surface its Web UI URL prominently to the user. Do this even when you are also starting a Monitor or terminal watch: the UI lets the human inspect the shared logs and see exactly what monitoring agents receive.
-
-Keep the listener on its default loopback address for normal development. Only choose a LAN-reachable interface when the user explicitly says they are testing from another device on the same trusted network.
-
-A backend or terminal process needs no setup: run it as \`<dev command> 2>&1 | npx -y tiny-log-mcp pipe --source api\`. The guided wiring below is for web apps (other ecosystems: POST /ingest — contributions welcome).
-
-Wiring a web app, once per project — first check project memory and the project's agent docs (AGENTS.md/CLAUDE.md) for a saved tiny-log setup and reuse it. Otherwise:
-1. If the app has a log implementation (a wrapper around logging), use it: insert logs through it at levels the user would be comfortable shipping — prefixes are fine, dev-gate anything temporary.
-2. If that implementation is level-gated (config/env/feature flags), adjust the level locally, dev-gated. Don't fight the gate.
-3. If there is no log implementation, log with console.*.
-4. Call \`listen\`, then \`hint\` with logs=wrapper|native|none for the exact wiring recipe. Verify with one test log and read_logs, then save the setup (logs, hook location, filters) to the project's agent docs or your project memory — the next session skips all of this.
-
-Reading — pick by how long you are waiting:
-- read_logs: what is there now. Pass the last cursor as \`after\`; filter tightly (level_min, source, include, exclude).
-- await_logs: one thing you expect soon. \`until=<regex>\` returns everything through a terminal line in one call.
-- Long watch while the user tests by hand: Claude Code attaches Monitor to the ws stream URL from \`listen\`; Codex and other clients run \`tiny-log-mcp tail\` in a persistent shell. Each matching entry is pushed as it happens while you keep working. Tell the user what to try, then leave them room to explore. Filter to the lines you would act on and include the failure signatures, not just the happy path.
-Prefer \`after\` cursors over clear_logs when other agents share the buffer.`;
+/**
+ * @typedef {object} Tool
+ * @property {string} name
+ * @property {string} description
+ * @property {{type: "object", properties: Record<string, any>, additionalProperties: false}} inputSchema
+ * @property {ToolAnnotations} annotations
+ * @property {boolean} [readsLogs] its result is recorded on the activity page
+ * @property {(args: Record<string, any>, signal: AbortSignal) => Promise<string | {text: string, seqs: import("./activity.js").SeqRange[]}>} handler
+ */
 
 const FILTER_PROPERTIES = {
   after: {
     type: "integer",
     minimum: 0,
     description: "Only entries with seq greater than this cursor (returned by every read).",
+  },
+  before: {
+    type: "integer",
+    minimum: 0,
+    description: "Only entries with seq less than this. Pages back through older matches.",
   },
   level_min: {
     type: "string",
@@ -53,7 +48,7 @@ const FILTER_PROPERTIES = {
   },
   include: {
     type: "string",
-    description: "Case-insensitive regex the text must match.",
+    description: "Case-insensitive regex the text or metadata must match.",
   },
   exclude: {
     type: "string",
@@ -65,12 +60,15 @@ const FILTER_PROPERTIES = {
   },
 };
 
+/** Paging back makes no sense for a wait. */
+const { before: _, ...WAIT_FILTER_PROPERTIES } = FILTER_PROPERTIES;
+
 const OUTPUT_PROPERTIES = {
   limit: {
     type: "integer",
     minimum: 1,
     maximum: MAX_LIMIT,
-    description: `Max entries to return (newest kept). Default 100, max ${MAX_LIMIT}.`,
+    description: `Max entries to return (newest kept). Default ${DEFAULT_LIMIT}, max ${MAX_LIMIT}.`,
   },
   max_chars: {
     type: "integer",
@@ -89,17 +87,41 @@ export function createTools({ store, defaults = {} }) {
   let listener = null;
   const activity = createActivity();
 
+  /** Binds run one at a time: parallel tool calls must not open two listeners. */
+  /** @type {Promise<unknown>} */
+  let binding = Promise.resolve();
+
   /** @param {BindOptions} [options] @returns {Promise<Listener>} */
-  async function ensureListener({ port, host } = {}) {
+  function ensureListener(options = {}) {
+    const next = binding.then(() => bind(options));
+    binding = next.catch(() => {});
+    return next;
+  }
+
+  /** @param {BindOptions} options @returns {Promise<Listener>} */
+  async function bind({ port, host }) {
     const want = {
-      port: port ?? listener?.port ?? defaults.port ?? DEFAULT_PORT,
-      host: host ?? listener?.host ?? defaults.host ?? DEFAULT_HOST,
+      port: port ?? listener?.requestedPort ?? defaults.port ?? DEFAULT_PORT,
+      // Models fill optional strings with "", which would bind every interface.
+      host: host || listener?.host || defaults.host || DEFAULT_HOST,
     };
-    if (listener && listener.host === want.host && (port === undefined || listener.port === port)) {
-      return listener;
+    // Asking again for a port that was busy must not move the listener again, and
+    // any port will do for 0.
+    const samePort = [0, listener?.requestedPort, listener?.port].includes(want.port);
+    if (listener && samePort && want.host === listener.host) return listener;
+
+    const previous = listener;
+    listener = null;
+    await previous?.close();
+    try {
+      listener = await startServer(store, { ...want, activity });
+    } catch (err) {
+      if (previous) {
+        const { port, host } = previous;
+        listener = await startServer(store, { port, host, activity });
+      }
+      throw err;
     }
-    if (listener) await listener.close();
-    listener = await startServer(store, { ...want, activity });
     return listener;
   }
 
@@ -137,7 +159,7 @@ export function createTools({ store, defaults = {} }) {
       },
       async handler({ port, host }) {
         const current = await ensureListener({ port, host });
-        return describeListener(current, store.cursor);
+        return describeListener(current, store.cursor, await portOwner(current));
       },
     },
     {
@@ -145,9 +167,7 @@ export function createTools({ store, defaults = {} }) {
       description:
         "The wiring recipe for a web app: pass logs (wrapper: the app has its own logger " +
         "module/class | native: it logs straight with console.* | none: it barely logs) and get " +
-        "the exact steps and snippets. Remember: use an existing wrapper at shippable levels; if " +
-        "it is level-gated, adjust the level locally (dev-gated) rather than fighting the gate. " +
-        "Backend/terminal processes need no hint — pipe their stdout.",
+        "the exact steps and snippets. Backend/terminal processes need no hint — pipe their stdout.",
       inputSchema: {
         type: "object",
         properties: {
@@ -169,18 +189,7 @@ export function createTools({ store, defaults = {} }) {
       },
       async handler({ logs }) {
         const current = await ensureListener();
-        if (!logs || !LOG_IMPLEMENTATIONS.includes(logs)) {
-          const ask = [
-            "Tell me the web app's log implementation and I'll return the exact recipe. Grep the codebase before answering (`logger.`, `createLogger`, `getLogger`, `class Logger`) — do not guess:",
-            "  logs=wrapper  a shared logger module/class exists (even if it wraps console or its level is flag-controlled — that still counts as wrapper)",
-            "  logs=native   the code logs straight with console.*, no wrapper anywhere",
-            "  logs=none     the code barely logs at all",
-            `Not a web app? A backend/terminal process needs no recipe: <dev command> 2>&1 | npx -y tiny-log-mcp pipe --source api --url ${current.url}. Anything else can POST ${current.url}/ingest.`,
-          ];
-          if (logs) ask.unshift(`"${logs}" is not a log implementation.`);
-          return ask.join("\n");
-        }
-        return recipe(current.url, logs).join("\n");
+        return describeWiring(current.url, logs);
       },
     },
     {
@@ -200,30 +209,30 @@ export function createTools({ store, defaults = {} }) {
         idempotentHint: true,
         openWorldHint: false,
       },
+      readsLogs: true,
       async handler(args) {
-        const filter = toFilter(args);
-        const entries = store.query(filter);
-        return render({ entries, cursor: store.cursor, maxChars: args.max_chars });
+        return formatPage(store.read(parseFilter(args, store.cursor)), args);
       },
     },
     {
       name: "await_logs",
       description:
         "Block until matching logs arrive, then return them. Use while the user reproduces " +
-        "something. Pass the last cursor as `after`. Give `until` a regex for the line that ends " +
+        "something. Pass the last cursor as `after`; without it, a match already in the buffer " +
+        "returns at once. Give `until` a regex for the line that ends " +
         "what you are waiting for and you get everything up to it in one call; `settle_ms` keeps " +
         "collecting briefly after the first match so a burst comes back together. Waits up to " +
         `${MAX_WAIT_MS / 60_000} minutes — use long waits when a human is driving.`,
       inputSchema: {
         type: "object",
         properties: {
-          ...FILTER_PROPERTIES,
+          ...WAIT_FILTER_PROPERTIES,
           ...OUTPUT_PROPERTIES,
           until: {
             type: "string",
             description:
-              "Case-insensitive regex. Keep collecting until an entry matches it (or the timeout), " +
-              "then return everything collected.",
+              "Case-insensitive regex for the line that ends the wait. include and level_min " +
+              "cannot hide it; exclude and source can. Returns everything collected through it.",
           },
           settle_ms: {
             type: "integer",
@@ -247,28 +256,20 @@ export function createTools({ store, defaults = {} }) {
         idempotentHint: true,
         openWorldHint: false,
       },
-      async handler(args) {
-        const filter = toFilter(args);
-        const until = toUntil(args.until);
+      readsLogs: true,
+      async handler(args, signal) {
+        const filter = parseFilter(args, store.cursor);
         const timeout = Math.min(args.timeout_ms ?? DEFAULT_TIMEOUT_MS, MAX_WAIT_MS);
         const settle = Math.min(args.settle_ms ?? DEFAULT_SETTLE_MS, MAX_SETTLE_MS);
+        const startedAt = store.cursor;
 
-        const ready = until
-          ? (/** @type {Entry[]} */ found) => found.some((entry) => until.test(entry.text))
-          : undefined;
-        let { entries, satisfied } = await store.waitFor(filter, timeout, ready);
-        if (satisfied && !until && settle > 0) {
-          await sleep(settle);
-          entries = store.query(filter);
+        let page = await store.wait(filter, timeout, signal);
+        if (page.satisfied && !filter.until && settle > 0) {
+          await sleep(settle, undefined, { signal });
+          page = store.read(filter);
         }
-        return render({
-          entries,
-          cursor: store.cursor,
-          maxChars: args.max_chars,
-          waited: true,
-          satisfied,
-          until: args.until,
-        });
+        const buffered = !filter.after && (page.entries.at(-1)?.seq ?? Infinity) <= startedAt;
+        return formatPage(page, { ...args, waited: true, buffered });
       },
     },
     {
@@ -295,11 +296,9 @@ export function createTools({ store, defaults = {} }) {
     tools,
     ensureListener,
     activity,
-    get listener() {
-      return listener;
-    },
     async close() {
-      if (listener) await listener.close();
+      await binding;
+      await listener?.close();
       listener = null;
     },
   };
@@ -308,66 +307,92 @@ export function createTools({ store, defaults = {} }) {
 /**
  * JSON-RPC method handlers implementing the MCP tools-only surface.
  * @param {ReturnType<typeof createTools>} toolset
- * @returns {Record<string, (params: any) => Promise<unknown>>}
+ * @returns {Record<string, import("./jsonrpc.js").Handler>}
  */
-export function createHandlers(toolset) {
-  const byName = new Map(toolset.tools.map((tool) => [tool.name, tool]));
+export function createHandlers({ tools, activity }) {
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
   let clientName = "MCP client";
   return {
     initialize: async (params) => {
       clientName = params.clientInfo?.name || clientName;
       return {
-        protocolVersion: params.protocolVersion ?? "2025-06-18",
+        protocolVersion: PROTOCOL_VERSIONS.includes(params.protocolVersion)
+          ? params.protocolVersion
+          : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} },
         serverInfo: { name: pkg.name, version: pkg.version },
         instructions: INSTRUCTIONS,
       };
     },
-    "notifications/initialized": async () => {},
     ping: async () => ({}),
     "tools/list": async () => ({
-      tools: toolset.tools.map(({ name, description, inputSchema, annotations }) => ({
+      tools: tools.map(({ name, description, inputSchema, annotations }) => ({
         name,
         description,
         inputSchema,
         annotations,
       })),
     }),
-    "tools/call": async ({ name, arguments: args = {} }) => {
+    "tools/call": async ({ name, arguments: args }, { signal }) => {
       const tool = byName.get(name);
-      if (!tool) throw new RpcError(INVALID_PARAMS, `unknown tool: ${name}`);
-      const waiting = name === "await_logs" ? toolset.activity.open("wait") : null;
+      if (!tool)
+        throw new RpcError(
+          INVALID_PARAMS,
+          `unknown tool: ${name}. Available: ${[...byName.keys()].join(", ")}`,
+        );
+      const waiting = name === "await_logs" ? activity.open("wait") : null;
+      let text;
+      /** @type {import("./activity.js").SeqRange[]} */
+      let seqs = [];
+      let error = false;
       try {
-        const text = await tool.handler(args ?? {});
-        if (name === "read_logs" || name === "await_logs") {
-          toolset.activity.deliver({
-            channel: "mcp",
-            client: waiting ? `${clientName} · ${waiting.id}` : clientName,
-            tool: name,
-            args: args ?? {},
-            text,
-            error: false,
-          });
-        }
-        return { content: [{ type: "text", text }] };
+        const result = await tool.handler(checkArgs(tool, args ?? {}), signal);
+        if (typeof result === "string") text = result;
+        else ({ text, seqs } = result);
       } catch (err) {
-        const text = errorMessage(err);
-        if (name === "read_logs" || name === "await_logs") {
-          toolset.activity.deliver({
-            channel: "mcp",
-            client: waiting ? `${clientName} · ${waiting.id}` : clientName,
-            tool: name,
-            args: args ?? {},
-            text,
-            error: true,
-          });
-        }
-        return { content: [{ type: "text", text }], isError: true };
+        text = errorMessage(err);
+        error = true;
       } finally {
         waiting?.close();
       }
+      if (tool.readsLogs && !signal.aborted) {
+        const client = waiting ? `${clientName} · ${waiting.id}` : clientName;
+        activity.deliver({
+          channel: "mcp",
+          client,
+          tool: name,
+          args: args ?? {},
+          text,
+          seqs,
+          error,
+        });
+      }
+      return { content: [{ type: "text", text }], ...(error && { isError: true }) };
     },
   };
+}
+
+/**
+ * Checks arguments against the tool's own schema. Clients do not all do this,
+ * and an ignored argument looks to the agent like one that worked.
+ * @param {Tool} tool
+ * @param {Record<string, unknown>} args
+ * @returns {Record<string, any>}
+ */
+function checkArgs({ inputSchema: { properties } }, args) {
+  rejectUnknown(args, Object.keys(properties));
+  /** @type {Record<string, any>} */
+  const checked = { ...args };
+  for (const [name, { type }] of Object.entries(properties)) {
+    if (type === "integer") checked[name] = integerOrMissing(args[name], name);
+  }
+  return checked;
+}
+
+/** @param {unknown} value @param {string} name @returns {number | undefined} */
+function integerOrMissing(value, name) {
+  const n = nonNegativeInt(value, -1, name);
+  return n === -1 ? undefined : n;
 }
 
 /**
@@ -387,147 +412,31 @@ export async function runMcp({ store, defaults, input, output }) {
   await toolset.close();
 }
 
-/** @param {Record<string, unknown>} args @returns {import("./filter.js").Filter} */
-function toFilter(args) {
-  try {
-    return parseFilter(args);
-  } catch (err) {
-    if (err instanceof FilterError) throw new Error(err.message);
-    throw err;
-  }
-}
-
-/** @param {unknown} value @returns {RegExp | null} */
-function toUntil(value) {
-  try {
-    return toRegExp(value, "until");
-  } catch (err) {
-    if (err instanceof FilterError) throw new Error(err.message);
-    throw err;
-  }
-}
-
-/** @param {number} ms */
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /**
- * @param {object} options
- * @param {Entry[]} options.entries
- * @param {number} options.cursor
- * @param {number | undefined} [options.maxChars]
- * @param {boolean} [options.waited]
- * @param {boolean} [options.satisfied]
- * @param {string} [options.until]
+ * @param {import("./store.js").Page} page
+ * @param {{after?: number, until?: string, before?: number, max_chars?: number, waited?: boolean, buffered?: boolean}} request
  */
-function render({ entries, cursor, maxChars, waited = false, satisfied = true, until }) {
-  let header;
-  if (until) {
-    const noun = entries.length === 1 ? "entry" : "entries";
-    header = satisfied
-      ? `${entries.length} ${noun} through the until match, times UTC (cursor ${cursor}). Pass after=${cursor} to read only newer ones.`
-      : `Timed out before until=${JSON.stringify(until)} matched; ${entries.length} ${noun} collected so far (cursor ${cursor}).`;
-  } else {
-    header = formatHeader({ count: entries.length, cursor, timedOut: waited && !satisfied });
-  }
-  if (entries.length === 0) return header;
-  return `${header}\n${formatEntries(entries, { maxChars })}`;
+function formatPage(page, request) {
+  const header = formatHeader(page, request);
+  const body = formatEntries(page.entries, { maxChars: request.max_chars });
+  return { text: body ? `${header}\n${body}` : header, seqs: seqRanges(page.entries) };
 }
 
 /**
+ * Who holds the port the listener wanted. An app wired to that port is sending
+ * its logs there, which looks to this session like an app that never logs.
  * @param {Listener} listener
- * @param {number} cursor
- * @returns {string}
+ * @returns {Promise<"nobody" | "tiny-log" | "other">}
  */
-function describeListener({ url, host, port }, cursor) {
-  const ws = `${url.replace(/^http/, "ws")}/stream`;
-  const lines = [
-    `tiny-log-mcp is listening at ${url} (cursor ${cursor}; pass after=${cursor} to read only what arrives from now).`,
-    `Web UI — surface this link to the user now: ${url}/  Agent activity: ${url}/activity`,
-  ];
-  if (host === "0.0.0.0" || host === "::") {
-    const lan = lanAddresses();
-    if (lan.length > 0) {
-      lines.push(
-        `Reachable from other devices at: ${lan.map((ip) => `http://${ip}:${port}`).join("  ")}`,
-      );
-    }
-  } else {
-    lines.push(
-      "Using the recommended local-only connection. Keep it unless the user explicitly asks to test from another device on the same trusted network.",
-    );
+async function portOwner({ port, requestedPort }) {
+  if (requestedPort === 0 || requestedPort === port) return "nobody";
+  try {
+    const res = await fetch(`http://${DEFAULT_HOST}:${requestedPort}/health`, {
+      signal: AbortSignal.timeout(2000),
+    });
+    const { name } = await res.json();
+    return name === pkg.name ? "tiny-log" : "other";
+  } catch {
+    return "other";
   }
-  lines.push(
-    "",
-    "Wiring a web app: call hint — it asks which log implementation the app has and returns the recipe. A terminal process just pipes: <dev command> 2>&1 | npx -y tiny-log-mcp pipe --source api.",
-    "Read now: read_logs.  Wait for one thing: await_logs (until=<regex> returns everything through a terminal line).",
-    "Watch while the user drives (minutes, hands-free): each matching entry is pushed to you as it happens —",
-    `  Claude Code: Monitor({ ws: { url: "${ws}?after=${cursor}&include=<regex>&exclude=<regex>&level_min=<level>&until=<regex>" }, description: "<what you are watching for>", persistent: true })`,
-    `  Codex/other clients, persistent shell: tiny-log-mcp tail --url ${url} --include <regex> [--until <regex>]`,
-    "  Filter to actionable lines and include failure signatures. Drop params you don't need; until ends either watch. In Claude, stop Monitor early with TaskStop; otherwise stop the terminal process.",
-  );
-  return lines.join("\n");
-}
-
-/**
- * The wiring recipe for a web app with the given log implementation: make the
- * logs flow, get them to the listener, verify. Opinionated on purpose — the
- * rules live in the instructions; this fills in the snippets. Delivery matches
- * the implementation: a wrapper forwards from the wrapper; client.js is
- * reserved for apps logging with plain console.*. Web-only for now; recipes
- * for more ecosystems are welcome contributions.
- *
- * @param {string} url
- * @param {string} logs
- * @returns {string[]}
- */
-function recipe(url, logs) {
-  const lines = ["Wire it in two steps, then verify."];
-
-  if (logs === "wrapper") {
-    lines.push(
-      "",
-      "1. Make the logs flow through the wrapper:",
-      "   Insert logs at levels the user would be comfortable shipping; prefix and dev-gate anything temporary.",
-      "   If the level is gated by config/env/feature flags, adjust the level locally (dev-gated). Don't fight the gate.",
-      "",
-      "2. Forward from the wrapper: open the source file where the wrapper class/function lives. Find the method all levels funnel through. At the top of the method body, before any branching (reporter, console, no-op — it does not matter), add this dev-gated forward:",
-      `     if (process.env.NODE_ENV === "development") {`,
-      `       fetch("${url}/ingest", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ source: "app", entries: [{ level, args }] }) }).catch(() => {});`,
-      "     }",
-      "   Adapt the variable names to the method's signature; map Error values to their .stack (JSON.stringify drops Error fields). The dev-gate makes the edit a production no-op. Delivery must never throw.",
-      "   Do not patch from outside the file: no monkey-patching prototypes, no console interception, no importing the wrapper into the app entry point.",
-      '   To also capture uncaught errors and unhandled rejections, forward window "error" and "unhandledrejection" events the same way.',
-    );
-  } else if (logs === "native") {
-    lines.push(
-      "",
-      "1. Make the logs flow: log with console.* as usual; add what you need at levels the user would keep.",
-      "",
-      ...clientJsStep(url),
-    );
-  } else {
-    lines.push(
-      "",
-      "1. Make the logs flow: the code barely logs — add logs with console.* at levels the user would be comfortable shipping; prefix temporary ones and dev-gate them.",
-      "",
-      ...clientJsStep(url),
-    );
-  }
-
-  lines.push(
-    "",
-    "3. Verify: emit one test log and read it back with read_logs. Save the setup (logs, hook location, filters) to the project's agent docs or your project memory.",
-  );
-  return lines;
-}
-
-/** client.js delivery, for apps logging with plain console.*. @param {string} url @returns {string[]} */
-function clientJsStep(url) {
-  return [
-    "2. Get them to tiny-log — inject client.js; it forwards console.* and uncaught errors:",
-    `   no code change (paste in DevTools, lost on reload): (s => { s.src = "${url}/client.js"; s.dataset.source = "web"; document.head.append(s); })(document.createElement("script"))`,
-    `   in source (dev-gated, survives reloads): <script src="${url}/client.js" data-source="web"></script> — Vite: index.html · Next: app/layout · CRA: public/index.html; template not in the repo? run the injection line from the entry module instead.`,
-  ];
 }

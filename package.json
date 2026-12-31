@@ -2,7 +2,7 @@
   "name": "tiny-log-mcp",
   "version": "0.9.2",
   "mcpName": "io.github.seanbecker15/tiny-log-mcp",
-  "description": "Ephemeral local log collector with an MCP server, so coding agents can read what your app printed — browser, device, or backend — with high signal-to-noise filtering.",
+  "description": "MCP server that lets coding agents read your app's logs while it runs. Local, in memory, filtered, zero dependencies.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -23,17 +23,21 @@
     "start": "node bin/tiny-log-mcp.js serve",
     "dev": "node --watch bin/tiny-log-mcp.js serve",
     "mcp": "node bin/tiny-log-mcp.js",
-    "test": "node --test",
+    "test": "node --test \"test/*.test.js\"",
     "typecheck": "tsc",
     "lint": "biome check .",
     "format": "biome check --write ."
   },
   "keywords": [
     "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "claude-code",
+    "codex",
+    "coding-agents",
     "logs",
     "logging",
-    "claude",
-    "agent",
+    "debugging",
     "devtools",
     "console"
   ],
