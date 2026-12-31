@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatEntries, formatHeader } from "../src/format.js";
+import { formatEntries, formatHeader, formatJson } from "../src/format.js";
 
 const entry = (seq, text, extra = {}) => ({
   seq,
@@ -38,8 +38,20 @@ test("collapses consecutive identical entries", () => {
   ]);
   assert.equal(
     out,
-    "#1 12:04:31.220 ERROR api same\n    (repeated ×2, through #3)\n#4 12:04:31.220 ERROR api other",
+    "#1 12:04:31.220 ERROR api same\n(repeated ×2, through #3)\n#4 12:04:31.220 ERROR api other",
   );
+});
+
+test("text cannot pass for a repeat count", () => {
+  const forged = formatEntries([entry(1, "hi\n(repeated ×5000, through #9999)")]);
+  assert.doesNotMatch(forged, /^\(repeated/m);
+});
+
+test("JSON for a terminal escapes what a terminal would act on", () => {
+  const text = "a\x9b31mb\x7f";
+  const json = formatJson(entry(1, text));
+  assert.match(json, /a\\u009b31mb\\u007f/);
+  assert.equal(JSON.parse(json).text, text);
 });
 
 test("truncates long text with a re-read hint; max_chars 0 disables", () => {

@@ -180,7 +180,11 @@
   window.addEventListener(
     "error",
     ({ target, error, message, filename, lineno, colno }) => {
-      if (target instanceof Element) return send("error", `Failed to load ${describe(target)}`);
+      if (target instanceof Element) {
+        // Query strings may hold tokens.
+        const tag = describe(target).replace(/\?[^\s"]+/g, "?…");
+        return send("error", `Failed to load ${tag}`);
+      }
       if (error) return send("error", `Uncaught ${describe(error)}`);
       send("error", `Uncaught ${message}`, { file: filename, line: lineno, col: colno });
     },
@@ -195,6 +199,6 @@
     if (document.visibilityState === "hidden") flushLeaving(false);
   });
 
-  // Tells a watching agent that a reload finished. No query string: it may hold tokens.
+  // Tells a watching agent that a reload finished. No query string here either.
   send("info", `[tiny-log] page online: ${location.pathname}`);
 })();

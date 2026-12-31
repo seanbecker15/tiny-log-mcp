@@ -48,6 +48,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          cache: false # code that ran in CI could have written to it
 
       # npm (>= 11.5.1, bundled with Node 24) exchanges the OIDC token for a
       # short-lived publish credential; provenance is attached automatically.

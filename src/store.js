@@ -1,5 +1,5 @@
 import { isDeadlineError, withDeadline } from "./deadline.js";
-import { endsRead, FilterError, judge, matches } from "./filter.js";
+import { createJudge, endsRead, matches, SlowPatternError } from "./filter.js";
 import { normalizeLevel } from "./levels.js";
 import { errorMessage, safeStringify } from "./util.js";
 
@@ -9,6 +9,8 @@ const MAX_SOURCE_CHARS = 80;
 const CONTROL_OR_SPACE = /[\s\x00-\x1f\x7f-\x9f]+/g;
 /** Capacity counts entries, and one entry can be megabytes. This bounds what they add up to. */
 const MAX_BUFFER_CHARS = 64 * 1024 * 1024;
+/** What a value in `meta` takes in memory beyond its JSON: `{}` is two characters but far more bytes. */
+const VALUE_OVERHEAD = 32;
 const MAX_META_DEPTH = 100;
 const READ_MS = 2000;
 
@@ -107,10 +109,7 @@ export function createStore({ capacity = DEFAULT_CAPACITY } = {}) {
     try {
       return withDeadline(READ_MS, () => scan(filter));
     } catch (err) {
-      if (!isDeadlineError(err)) throw err;
-      throw new FilterError(
-        "the patterns took too long on these logs. Avoid joining words with .* and narrow the read with source, level_min or after.",
-      );
+      throw isDeadlineError(err) ? new SlowPatternError() : err;
     }
   }
 
@@ -159,10 +158,14 @@ export function createStore({ capacity = DEFAULT_CAPACITY } = {}) {
     const page = read(filter);
     if (page.satisfied || timeoutMs <= 0 || signal?.aborted) return Promise.resolve(page);
     return new Promise((resolve, reject) => {
-      const finish = () => {
+      const judge = createJudge(filter);
+      const stop = () => {
         unsubscribe();
         clearTimeout(timer);
         signal?.removeEventListener("abort", finish);
+      };
+      const finish = () => {
+        stop();
         // Entries sent as one batch are added in one synchronous loop. Reading
         // after it returns the batch whole.
         queueMicrotask(() => {
@@ -175,8 +178,13 @@ export function createStore({ capacity = DEFAULT_CAPACITY } = {}) {
       };
       const unsubscribe = subscribe((event, entry) => {
         if (event !== "entry") return;
-        const { matched, ended } = judge(entry, filter);
-        if (filter.until ? ended : matched) finish();
+        try {
+          const { matched, ended } = judge(entry);
+          if (filter.until ? ended : matched) finish();
+        } catch (err) {
+          stop();
+          reject(err);
+        }
       });
       const timer = setTimeout(finish, timeoutMs);
       signal?.addEventListener("abort", finish);
@@ -222,7 +230,9 @@ export function createStore({ capacity = DEFAULT_CAPACITY } = {}) {
 /** @param {unknown} source @returns {string | undefined} */
 function toSource(source) {
   if (typeof source !== "string") return undefined;
-  return source.replace(CONTROL_OR_SPACE, " ").trim().slice(0, MAX_SOURCE_CHARS) || undefined;
+  const line = source.replace(CONTROL_OR_SPACE, " ").trim().slice(0, MAX_SOURCE_CHARS);
+  // Copied, because a slice keeps the whole string it came from in memory.
+  return Buffer.from(line).toString() || undefined;
 }
 
 /**
@@ -234,18 +244,22 @@ function toSource(source) {
 function checkMeta(meta) {
   if (!meta || typeof meta !== "object" || Object.keys(meta).length === 0) return { size: 0 };
   try {
-    if (isDeeperThan(meta, MAX_META_DEPTH)) throw new Error("nested too deeply");
-    const { length } = JSON.stringify(meta);
-    return { fields: /** @type {Record<string, unknown>} */ (meta), size: length };
+    const overhead = countValues(meta, MAX_META_DEPTH) * VALUE_OVERHEAD;
+    const size = JSON.stringify(meta).length + overhead;
+    return { fields: /** @type {Record<string, unknown>} */ (meta), size };
   } catch (err) {
     return { fields: { unreadable: errorMessage(err) }, size: 0 };
   }
 }
 
-/** @param {unknown} value @param {number} levels @returns {boolean} */
-function isDeeperThan(value, levels) {
-  if (value === null || typeof value !== "object") return false;
-  return levels === 0 || Object.values(value).some((child) => isDeeperThan(child, levels - 1));
+/** Counts a value and everything in it. Throws past `levels` of nesting. */
+/** @param {unknown} value @param {number} levels @returns {number} */
+function countValues(value, levels) {
+  if (value === null || typeof value !== "object") return 1;
+  if (levels === 0) throw new Error("nested too deeply");
+  let count = 1;
+  for (const child of Object.values(value)) count += countValues(child, levels - 1);
+  return count;
 }
 
 /**
@@ -262,7 +276,7 @@ function toIsoTimestamp(ts) {
   // Python's asctime puts a comma before the milliseconds.
   let value = typeof ts === "string" ? ts.replace(/(:\d\d),(\d{3})/, "$1.$2") : ts;
   const epoch = Number(value);
-  if (epoch > 0) {
+  if (epoch > 0 && Number.isFinite(epoch)) {
     value = epoch < 1e11 ? epoch * 1000 : epoch;
     while (value >= 1e14) value /= 1000;
   }

@@ -138,6 +138,7 @@ test("wrong arguments are errors, not unfiltered reads", async () => {
     [{ include: "(" }, /include is not a valid regular expression/],
     [{ limit: "many" }, /limit must be a non-negative integer/],
     [{ max_chars: "abc" }, /max_chars must be/],
+    [{ include: ["a", "b"] }, /include must be a string/],
   ];
   for (const [args, message] of cases) {
     const result = await call("read_logs", args);
@@ -332,4 +333,12 @@ test("listen's commands name the URL whenever the default one would not reach it
     describeListener({ ...listener, host, url: `http://${host}:7710` }, 0, "nobody");
   assert.ok(!describe("127.0.0.1").includes("--url"));
   assert.ok(describe("192.168.1.5").includes("--url http://192.168.1.5:7710"));
+});
+
+test("listen refuses a host that is not a string, which could bind every interface", async () => {
+  for (const host of [["127.0.0.1"], 127, true]) {
+    const result = await call("listen", { host });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /host must be a string/);
+  }
 });

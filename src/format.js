@@ -15,7 +15,7 @@ const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
  *           at OrderService.load (src/orders.ts:88:14)
  *       meta: {"orderId":42}
  *   #4813 12:04:31.221 WARN  web fetch /api/orders 500
- *       (repeated ×36, through #4849)
+ *   (repeated ×36, through #4849)
  *
  * Consecutive identical entries collapse into one line with a repeat count.
  * Long entries are cut at `maxChars` with a hint on how to re-read them whole.
@@ -33,11 +33,24 @@ export function formatEntries(entries, { maxChars = DEFAULT_MAX_CHARS } = {}) {
     while (j < entries.length && sameMessage(entries[j], entry)) j++;
     lines.push(formatEntry(entry, maxChars));
     if (j - i > 1) {
-      lines.push(`    (repeated ×${j - i - 1}, through #${entries[j - 1].seq})`);
+      // Not indented: text is, so it cannot pass for this line either.
+      lines.push(`(repeated ×${j - i - 1}, through #${entries[j - 1].seq})`);
     }
     i = j;
   }
   return lines.join("\n");
+}
+
+/**
+ * An entry as one line of JSON. `tail --json` prints it to a terminal, and JSON
+ * leaves in some of the characters that terminals act on.
+ * @param {Entry} entry
+ */
+export function formatJson(entry) {
+  return JSON.stringify(entry).replace(
+    /[\x7f-\x9f]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 }
 
 /**

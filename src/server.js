@@ -1,19 +1,20 @@
+import { lookup } from "node:dns/promises";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
-import { isIP } from "node:net";
+import { BlockList, isIP } from "node:net";
 import { networkInterfaces } from "node:os";
 import pkg from "../package.json" with { type: "json" };
 import { createActivity, seqRanges } from "./activity.js";
 import {
+  createJudge,
   FILTER_KEYS,
   FilterError,
-  judge,
   MAX_LIMIT,
   nonNegativeInt,
   parseFilter,
   rejectUnknown,
 } from "./filter.js";
-import { DEFAULT_MAX_CHARS, formatEntries } from "./format.js";
+import { DEFAULT_MAX_CHARS, formatEntries, formatJson } from "./format.js";
 import { fromRecord } from "./record.js";
 import { errorMessage } from "./util.js";
 import { acceptWebSocket } from "./ws.js";
@@ -22,9 +23,11 @@ import { acceptWebSocket } from "./ws.js";
 /** @typedef {import("./activity.js").Activity} Activity */
 /** @typedef {import("node:stream").Duplex} Duplex */
 /** @typedef {(event: string, data: unknown) => void} SendEvent */
+/** @typedef {(req: http.IncomingMessage) => string | null} Refusal why a request may not read, or null */
 /**
  * @typedef {object} Listener
  * @property {string} host
+ * @property {boolean} wildcard whether it listens on every network interface
  * @property {number} port the port in use
  * @property {number} requestedPort the port asked for; differs from `port` when that one was busy
  * @property {string} url
@@ -36,12 +39,20 @@ export const DEFAULT_PORT = 7710;
 export const DEFAULT_HOST = "127.0.0.1";
 export const MAX_WAIT_MS = 600_000;
 const MAX_BODY_BYTES = 5 * 1024 * 1024;
+/** More than client.js can fit in one request. Millions of tiny entries would block the process for seconds. */
+const MAX_BATCH_ENTRIES = 20_000;
 /** A reader this far behind is stuck; dropping it keeps its backlog out of memory. */
 const MAX_BACKLOG_BYTES = 64 * 1024 * 1024;
 /** Matches MAX_ENTRIES in public/index.js. */
 const VIEWER_ENTRIES = 10_000;
 const HEARTBEAT_MS = 25_000;
 const PUBLIC_DIR = new URL("../public/", import.meta.url);
+
+const LOOPBACK = /^(::1$|(::ffff:)?127\.)/;
+/** The addresses that mean every network interface. */
+const WILDCARDS = new BlockList();
+WILDCARDS.addAddress("0.0.0.0");
+WILDCARDS.addAddress("::", "ipv6");
 
 const HTML = "text/html; charset=utf-8";
 const JAVASCRIPT = "text/javascript; charset=utf-8";
@@ -72,8 +83,14 @@ export function createServer(store, { activity = createActivity(), host } = {}) 
   // those as upgrades would refuse their logs.
   const shouldUpgradeCallback = (/** @type {http.IncomingMessage} */ req) =>
     req.headers.upgrade?.toLowerCase() === "websocket";
+  /** @type {Refusal} */
+  const refuse = (req) => {
+    const address = server.address();
+    const isLocal = typeof address === "object" && LOOPBACK.test(address?.address ?? "");
+    return refuseRead(req, host, isLocal);
+  };
   const server = http.createServer({ shouldUpgradeCallback }, (req, res) => {
-    handle(store, activity, host, req, res).catch((err) => {
+    handle(store, activity, refuse, req, res).catch((err) => {
       if (res.headersSent) res.destroy();
       else sendJson(res, err instanceof FilterError ? 400 : 500, { error: errorMessage(err) });
     });
@@ -81,7 +98,7 @@ export function createServer(store, { activity = createActivity(), host } = {}) 
   server.on("upgrade", (req, socket, head) => {
     socket.on("error", () => socket.destroy());
     try {
-      stream(store, activity, host, req, socket, head);
+      stream(store, activity, refuse, req, socket, head);
     } catch (err) {
       refuseUpgrade(socket, "400 Bad Request", errorMessage(err));
     }
@@ -110,10 +127,12 @@ export async function startServer(
     upgraded.add(socket);
     socket.once("close", () => upgraded.delete(socket));
   });
+  // "0", "::0" and more spell the same address, so ask what the host resolves to.
+  const wildcard = isWildcard((await lookup(host)).address);
   try {
     // macOS lets a wildcard address share a port that another session holds on
     // loopback, and local apps would then reach that session instead.
-    if (isWildcard(host)) await assertFree(port);
+    if (wildcard) await assertFree(port);
     await bind(server, port, host);
   } catch (err) {
     if (/** @type {NodeJS.ErrnoException} */ (err).code !== "EADDRINUSE") throw err;
@@ -122,9 +141,10 @@ export async function startServer(
   const actualPort = /** @type {import("node:net").AddressInfo} */ (server.address()).port;
   return {
     host,
+    wildcard,
     port: actualPort,
     requestedPort: port,
-    url: `http://${urlHost(host)}:${actualPort}`,
+    url: `http://${wildcard ? "localhost" : urlHost(host)}:${actualPort}`,
     activity,
     close: () =>
       new Promise((resolve) => {
@@ -143,19 +163,19 @@ export function lanAddresses() {
     .map((iface) => iface.address);
 }
 
-/** @param {string} host */
-export function isWildcard(host) {
-  return host === "0.0.0.0" || host === "::";
+/** @param {string} address */
+function isWildcard(address) {
+  return WILDCARDS.check(address, isIP(address) === 6 ? "ipv6" : "ipv4");
 }
 
 /**
  * @param {Store} store
  * @param {Activity} activity
- * @param {string | undefined} boundHost
+ * @param {Refusal} refuse
  * @param {http.IncomingMessage} req
  * @param {http.ServerResponse} res
  */
-async function handle(store, activity, boundHost, req, res) {
+async function handle(store, activity, refuse, req, res) {
   const url = requestUrl(req);
   const { pathname } = url;
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -168,7 +188,7 @@ async function handle(store, activity, boundHost, req, res) {
   }
   if (req.method === "GET" && STATIC.has(pathname)) return serveFile(res, pathname);
 
-  const refusal = refuseRead(req, boundHost);
+  const refusal = refuse(req);
   if (refusal) return sendJson(res, 403, { error: refusal });
 
   switch (`${req.method} ${pathname}`) {
@@ -244,13 +264,14 @@ function toRead({ client, ts, seqs }) {
  *
  * @param {http.IncomingMessage} req
  * @param {string | undefined} boundHost
+ * @param {boolean} isLocal whether only this machine can connect
  * @returns {string | null}
  */
-function refuseRead({ headers }, boundHost) {
+function refuseRead({ headers }, boundHost, isLocal) {
   const { host, origin } = headers;
   // DNS rebinding: a website can point its own domain at 127.0.0.1 and become
   // "same-origin", but it cannot hide that domain from the Host header.
-  if (host !== undefined && isPublicName(host, boundHost)) {
+  if (host !== undefined && !isOwnName(host, boundHost, isLocal)) {
     return `refused Host ${host}: read logs through an IP address or localhost`;
   }
   const site = headers["sec-fetch-site"];
@@ -261,15 +282,18 @@ function refuseRead({ headers }, boundHost) {
 }
 
 /**
- * Whether a Host header names a domain that anyone could register. IP
- * addresses, single-label names and private suffixes cannot be rebound.
+ * Whether a Host header is a name nobody else can point here. Other devices may
+ * also use this machine's name on the local network, which that network's DNS
+ * could rebind, so a listener that only this machine can reach refuses those.
  * @param {string} hostHeader
  * @param {string | undefined} boundHost
+ * @param {boolean} isLocal
  */
-function isPublicName(hostHeader, boundHost) {
+function isOwnName(hostHeader, boundHost, isLocal) {
   const name = hostHeader.replace(/:\d+$/, "").replace(/\.$/, "").toLowerCase();
-  if (name === boundHost?.toLowerCase() || isIP(name) || name.startsWith("[")) return false;
-  return name.includes(".") && !/\.(localhost|local|internal)$/.test(name);
+  if (name === boundHost?.toLowerCase() || isIP(name.replace(/^\[(.*)\]$/, "$1"))) return true;
+  if (/^(.+\.)?localhost$/.test(name)) return true;
+  return !isLocal && (!name.includes(".") || /\.(local|internal)$/.test(name));
 }
 
 /** @param {http.ServerResponse} res @param {string} pathname */
@@ -311,6 +335,9 @@ async function ingest(store, req, res, url) {
     batch = { entries: [level ? { text: body, level } : { text: body }] };
   }
 
+  if (batch.entries.length > MAX_BATCH_ENTRIES) {
+    return sendJson(res, 413, { error: `more than ${MAX_BATCH_ENTRIES} entries in one request` });
+  }
   for (const item of batch.entries) {
     const isRecord = item !== null && typeof item === "object";
     const { source: own, ...record } = /** @type {Record<string, unknown>} */ (
@@ -387,15 +414,15 @@ function sendEvents(activity, res, start) {
  *
  * @param {Store} store
  * @param {Activity} activity
- * @param {string | undefined} boundHost
+ * @param {Refusal} refuse
  * @param {http.IncomingMessage} req
  * @param {Duplex} socket
  * @param {Buffer} head
  */
-function stream(store, activity, boundHost, req, socket, head) {
+function stream(store, activity, refuse, req, socket, head) {
   const { pathname, searchParams } = requestUrl(req);
   if (pathname !== "/stream") return refuseUpgrade(socket, "404 Not Found");
-  const refusal = refuseRead(req, boundHost);
+  const refusal = refuse(req);
   if (refusal) return refuseUpgrade(socket, "403 Forbidden", refusal);
 
   const params = Object.fromEntries(searchParams);
@@ -412,7 +439,7 @@ function stream(store, activity, boundHost, req, socket, head) {
   const emit = (entry, ended) => {
     if (ws.closed) return;
     const text =
-      params.format === "json" ? JSON.stringify(entry) : formatEntries([entry], { maxChars });
+      params.format === "json" ? formatJson(entry) : formatEntries([entry], { maxChars });
     ws.send(text);
     activity.deliver({
       channel: "stream",
@@ -425,13 +452,18 @@ function stream(store, activity, boundHost, req, socket, head) {
     });
     if (ended) ws.close(1000, "until matched");
   };
+  const judge = createJudge(filter);
   const last = filter.until && replay.satisfied ? replay.entries.at(-1) : null;
   for (const entry of replay.entries) emit(entry, entry === last);
   ws.onClose(
     store.subscribe((event, entry) => {
       if (event !== "entry") return;
-      const { matched, ended } = judge(entry, filter);
-      if (matched) emit(entry, ended);
+      try {
+        const { matched, ended } = judge(entry);
+        if (matched) emit(entry, ended);
+      } catch (err) {
+        ws.close(1008, errorMessage(err));
+      }
     }),
   );
 }
@@ -490,7 +522,6 @@ async function assertFree(port) {
 
 /** @param {string} host @returns {string} */
 function urlHost(host) {
-  if (isWildcard(host)) return "localhost";
   return isIP(host) === 6 ? `[${host}]` : host;
 }
 

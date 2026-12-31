@@ -120,11 +120,13 @@ test("errors keep their cause and their inner errors", () => {
 test("captures uncaught errors, rejections and failed resources", () => {
   const page = openPage();
   page.listeners.error({ target: page.page, message: "Script error.", filename: "", lineno: 0 });
-  page.listeners.error({ target: new page.page.Element('<img src="/x.png">') });
+  page.listeners.error({
+    target: new page.page.Element('<img src="/x.png?token=secret&amp;w=2" alt="x">'),
+  });
   page.listeners.unhandledrejection({ reason: "nope" });
   assert.deepEqual(page.messages(), [
     "Uncaught Script error.",
-    'Failed to load <img src="/x.png">',
+    'Failed to load <img src="/x.png?…" alt="x">',
     "Unhandled promise rejection: nope",
   ]);
 });

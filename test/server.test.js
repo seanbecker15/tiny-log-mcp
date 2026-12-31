@@ -307,9 +307,9 @@ test("an IPv6 address is bracketed in the URL", async () => {
 });
 
 /** fetch cannot set Host or Sec-Fetch-Site; node:http can. */
-function rawRequest(path, headers, method = "GET") {
+function rawRequest(path, headers, method = "GET", port = listener.port) {
   return new Promise((resolve, reject) => {
-    const req = http.request({ port: listener.port, path, method, headers }, (res) => {
+    const req = http.request({ port, path, method, headers }, (res) => {
       res.resume();
       res.on("end", () => resolve(res.statusCode));
     });
@@ -323,16 +323,21 @@ test("a website cannot read or clear logs by pointing its domain here (DNS rebin
     assert.equal(await rawRequest(path, { host: `evil.example:${listener.port}` }), 403, path);
   }
   assert.equal(await rawRequest("/logs", { host: "evil.example" }, "DELETE"), 403);
-  for (const host of [
-    "localhost",
-    "app.localhost",
-    "192.168.1.20",
-    "[::1]",
-    "my-mac.local",
-    "db",
-  ]) {
+  for (const host of ["localhost", "app.localhost", "192.168.1.20", "[::1]"]) {
     assert.equal(await rawRequest("/logs", { host: `${host}:${listener.port}` }), 200, host);
   }
+});
+
+test("names on the local network work only when other devices can connect", async () => {
+  const names = ["my-mac.local", "db", "host.docker.internal"];
+  for (const host of [...names, "[::1].evil.example"]) {
+    assert.equal(await rawRequest("/logs", { host }), 403, host);
+  }
+  const wild = await startServer(createStore(), { host: "0.0.0.0", port: 0 });
+  for (const host of names) {
+    assert.equal(await rawRequest("/logs", { host }, "GET", wild.port), 200, host);
+  }
+  await wild.close();
 });
 
 test("a website cannot time or trigger reads across origins", async () => {
@@ -370,6 +375,16 @@ test("a misspelled query parameter is refused, not ignored", async () => {
 test("an oversized body gets a 413 the sender can read", async () => {
   const res = await post("/ingest", "x".repeat(6 * 1024 * 1024), { "content-type": "text/plain" });
   assert.equal(res.status, 413);
+});
+
+test("too many entries in one request are refused, not half stored", async () => {
+  const { cursor } = store;
+  const post = (count) =>
+    fetch(`${listener.url}/ingest`, { method: "POST", body: `[${Array(count).fill(0)}]` });
+  const refused = await post(20_001);
+  assert.equal(refused.status, 413);
+  assert.match((await refused.json()).error, /more than 20000 entries/);
+  assert.equal(store.cursor, cursor);
 });
 
 test("JSON is recognized without a JSON content type", async () => {
@@ -432,4 +447,14 @@ test("a wildcard address does not share a port that loopback already uses", asyn
   const wild = await startServer(createStore(), { host: "0.0.0.0", port: listener.port });
   assert.notEqual(wild.port, listener.port);
   await wild.close();
+});
+
+test("every spelling of the wildcard address is recognized", async () => {
+  for (const host of ["0.0.0.0", "0", "::", "::0", "::ffff:0.0.0.0"]) {
+    const wild = await startServer(createStore(), { host, port: 0 });
+    assert.equal(wild.wildcard, true, host);
+    assert.equal(wild.url, `http://localhost:${wild.port}`);
+    await wild.close();
+  }
+  assert.equal(listener.wildcard, false);
 });
