@@ -23,14 +23,15 @@ Ephemeral local log collector + MCP server. Zero runtime dependencies, Node ≥ 
   update `server.json`, so change both files, commit, then tag.
 - **Pushing a `v*` tag publishes to npm.** `.github/workflows/release.yml` is triggered by the tag,
   verifies it against `package.json` and `server.json`, repeats lint/typecheck/test, publishes through
-  npm trusted publishing (OIDC, with provenance) and creates the GitHub release. Each step is its own
-  job with only the permission it needs, and a failed run can be re-run. Do not run
-  `npm publish` manually and do not describe npm publication as a separate action after a release
-  tag is pushed.
+  npm trusted publishing (OIDC, with provenance) and creates the GitHub release. It then installs
+  the version from npm, tests it with `.github/smoke.js` and lists it in the MCP Registry. Each step
+  is its own job with only the permission it needs, and a failed run can be re-run. Do not run
+  `npm publish` or `mcp-publisher publish` manually and do not describe either as a separate action
+  after a release tag is pushed.
 - A plain branch push does not publish. A release push should use `git push --follow-tags` (or push
   `main` and the intended tag explicitly), then monitor the Release workflow to completion and
-  verify the npm version and GitHub release. Report a failed or partial release precisely before
-  retrying; never paper over it with a new tag or a manual publish.
+  verify the npm version, GitHub release and registry listing. Report a failed or partial release
+  precisely before retrying; never paper over it with a new tag or a manual publish.
 - Keep GitHub Actions pinned to full commit SHAs and preserve least-privilege workflow permissions.
 
 ## Layout
