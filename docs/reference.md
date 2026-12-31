@@ -310,6 +310,9 @@ status (`/mcp` in Claude Code). Restart the client after changing its configurat
 second uses another port, and an app wired to 7710 keeps sending to the first. Point the app at the
 URL from `listen`, or read the other session with `npx -y tiny-log-mcp tail --port 7710`.
 
+**Codex chats see each other's logs.** Recent Codex versions run one server for all chats in the same
+folder, so those chats share a buffer. Pass `after` cursors there instead of calling `clear_logs`.
+
 **Browser logs do not arrive.** Look for Content Security Policy or mixed-content errors in the
 browser console. Allow the listener in your development policy only, or forward from your logger.
 
