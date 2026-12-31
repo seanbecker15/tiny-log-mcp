@@ -5,6 +5,8 @@ const OP_TEXT = 0x1;
 const OP_CLOSE = 0x8;
 const OP_PING = 0x9;
 const OP_PONG = 0xa;
+/** Clients only send close and ping, whose payloads the protocol caps at 125 bytes. */
+const MAX_INBOUND_BYTES = 64 * 1024;
 
 /**
  * @typedef {object} WebSocketConnection
@@ -23,9 +25,10 @@ const OP_PONG = 0xa;
  * @param {import("node:http").IncomingMessage} req
  * @param {import("node:stream").Duplex} socket
  * @param {Buffer} head bytes received after the headers, if any
+ * @param {number} maxBacklog unsent bytes at which a client that stopped reading is dropped
  * @returns {WebSocketConnection | null}
  */
-export function acceptWebSocket(req, socket, head) {
+export function acceptWebSocket(req, socket, head, maxBacklog) {
   const key = req.headers["sec-websocket-key"];
   if (typeof key !== "string" || String(req.headers.upgrade ?? "").toLowerCase() !== "websocket") {
     socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
@@ -54,7 +57,9 @@ export function acceptWebSocket(req, socket, head) {
   };
   /** @param {string} text */
   const send = (text) => {
-    if (!closed) socket.write(frame(OP_TEXT, Buffer.from(text, "utf8")));
+    if (closed) return;
+    socket.write(frame(OP_TEXT, Buffer.from(text, "utf8")));
+    if (socket.writableLength > maxBacklog) socket.destroy();
   };
   const close = (code = 1000, reason = "") => {
     if (closed) return;
@@ -77,10 +82,11 @@ export function acceptWebSocket(req, socket, head) {
       if (parsed.opcode === OP_PING) socket.write(frame(OP_PONG, parsed.payload));
       // Data frames from the client are ignored: the stream is one-way.
     }
+    if (buffer.length > MAX_INBOUND_BYTES) socket.destroy();
   });
   socket.on("close", finish);
-  socket.on("end", finish);
-  socket.on("error", finish);
+  // HTTP sockets stay half-open when the peer leaves without a close frame.
+  socket.on("end", () => socket.end());
 
   return {
     send,

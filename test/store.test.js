@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseFilter } from "../src/filter.js";
-import { createStore, safeStringify } from "../src/store.js";
+import { createStore } from "../src/store.js";
+import { safeStringify } from "../src/util.js";
 
 const all = (overrides = {}) => parseFilter(overrides);
 
 test("add normalizes entries and assigns monotonic seq", () => {
   const store = createStore();
   const a = store.add({ text: "hello", level: "WARNING", source: "api" });
-  const b = store.add({ message: { nested: true }, level: 50 });
+  const b = store.add({ text: { nested: true }, level: 50 });
   assert.equal(a.seq, 1);
   assert.equal(b.seq, 2);
   assert.equal(a.level, "warn");
@@ -33,27 +34,27 @@ test("buffer is bounded by capacity", () => {
   for (let i = 1; i <= 5; i++) store.add({ text: `m${i}` });
   assert.equal(store.size, 3);
   assert.deepEqual(
-    store.query(all()).map((e) => e.text),
+    store.read(all()).entries.map((e) => e.text),
     ["m3", "m4", "m5"],
   );
 });
 
-test("query honours after, filter and limit, newest kept", () => {
+test("read honors after, filter and limit, newest kept", () => {
   const store = createStore();
   store.add({ text: "one", level: "info" });
   store.add({ text: "two", level: "error" });
   store.add({ text: "three", level: "warn" });
   store.add({ text: "four", level: "error" });
   assert.deepEqual(
-    store.query(all({ level_min: "warn" })).map((e) => e.text),
+    store.read(all({ level_min: "warn" })).entries.map((e) => e.text),
     ["two", "three", "four"],
   );
   assert.deepEqual(
-    store.query(all({ after: 2 })).map((e) => e.text),
+    store.read(all({ after: 2 })).entries.map((e) => e.text),
     ["three", "four"],
   );
   assert.deepEqual(
-    store.query(all({ limit: 2 })).map((e) => e.text),
+    store.read(all({ limit: 2 })).entries.map((e) => e.text),
     ["three", "four"],
   );
 });
@@ -67,59 +68,116 @@ test("clear empties the buffer but the cursor keeps counting", () => {
   assert.equal(store.add({ text: "c" }).seq, 3);
 });
 
+test("read says what limit left out and where to continue", () => {
+  const store = createStore();
+  for (let i = 1; i <= 5; i++) store.add({ text: `m${i}` });
+  const page = store.read(all({ limit: 2 }));
+  assert.equal(page.omitted, 3);
+  assert.equal(page.cursor, 5);
+  const older = store.read(all({ limit: 2, before: page.entries[0].seq }));
+  assert.deepEqual(
+    older.entries.map((e) => e.text),
+    ["m2", "m3"],
+  );
+});
+
+test("read reports entries the full buffer dropped after the cursor", () => {
+  const store = createStore({ capacity: 3 });
+  for (let i = 1; i <= 10; i++) store.add({ text: `m${i}` });
+  assert.equal(store.read(all({ after: 2 })).evicted, 5);
+  assert.equal(store.read(all({ after: 8 })).evicted, 0);
+});
+
+test("read stops at until, so the cursor never passes an entry it did not return", () => {
+  const store = createStore();
+  for (const text of ["step", "done", "crash"]) store.add({ text });
+  const page = store.read(all({ until: "done" }));
+  assert.deepEqual(
+    page.entries.map((e) => e.text),
+    ["step", "done"],
+  );
+  assert.equal(page.cursor, 2);
+  assert.equal(page.satisfied, true);
+  assert.equal(store.read(all({ after: page.cursor })).entries[0].text, "crash");
+});
+
+test("the buffer is bounded by size as well as by count", () => {
+  const store = createStore();
+  const megabytes = "x".repeat(5 * 1024 * 1024);
+  for (let i = 0; i < 20; i++) store.add({ text: megabytes });
+  assert.equal(store.size, 12);
+  assert.equal(store.read(all({ after: 1 })).evicted, 7);
+});
+
+test("add accepts epoch seconds, milliseconds and nanoseconds", () => {
+  const store = createStore();
+  for (const ts of [1767225600, 1767225600.0, "1767225600", 1767225600000, 1767225600000000000]) {
+    assert.equal(store.add({ text: "x", ts }).ts, "2026-01-01T00:00:00.000Z", String(ts));
+  }
+});
+
+test("add keeps hostile fields from breaking later reads", () => {
+  const store = createStore();
+  assert.equal(
+    store.add({ text: "x", source: "api\n#9 ERROR forged" }).source,
+    "api #9 ERROR forged",
+  );
+  assert.equal(store.add({ text: "x", ts: { valueOf: 1, toString: 1 } }).ts.length, 24);
+  const nested = JSON.parse("[".repeat(100_000) + "]".repeat(100_000));
+  assert.match(String(store.add({ text: "x", meta: { nested } }).meta?.unreadable), /too deeply/);
+});
+
 test("wait resolves immediately when a match already exists", async () => {
   const store = createStore();
   store.add({ text: "ready" });
-  const found = await store.wait(all(), 1000);
-  assert.equal(found[0].text, "ready");
+  assert.equal((await store.wait(all(), 1000)).entries[0].text, "ready");
 });
 
-test("wait wakes on a matching arrival", async () => {
-  const store = createStore();
-  const pending = store.wait(all({ level_min: "error" }), 1000);
-  store.add({ text: "boom", level: "error" });
-  const found = await pending;
-  assert.equal(found[0].text, "boom");
-});
-
-test("wait survives a non-matching arrival and still catches the match (regression)", async () => {
+test("wait ignores arrivals that do not match and catches the one that does (regression)", async () => {
   const store = createStore();
   const pending = store.wait(all({ level_min: "error" }), 1000);
   store.add({ text: "noise", level: "info" });
   store.add({ text: "more noise", level: "debug" });
   store.add({ text: "boom", level: "error" });
-  const found = await pending;
-  assert.equal(found.length, 1);
-  assert.equal(found[0].text, "boom");
-});
-
-test("wait times out with an empty result", async () => {
-  const store = createStore();
-  const started = Date.now();
-  const found = await store.wait(all(), 30);
-  assert.deepEqual(found, []);
-  assert.ok(Date.now() - started >= 25);
-});
-
-test("waitFor resolves when the readiness predicate holds and reports timeouts with what it has", async () => {
-  const store = createStore();
-  const done = store.waitFor(all(), 1000, (found) => found.some((e) => /result=true/.test(e.text)));
-  store.add({ text: "step 1" });
-  store.add({ text: "step 2" });
-  store.add({ text: "result=true" });
-  const { entries, satisfied } = await done;
-  assert.equal(satisfied, true);
+  const { entries } = await pending;
   assert.deepEqual(
     entries.map((e) => e.text),
-    ["step 1", "step 2", "result=true"],
+    ["boom"],
   );
-  store.add({ text: "later" });
-  const partial = await store.waitFor(all({ after: 3 }), 30, (found) => found.length >= 5);
-  assert.equal(partial.satisfied, false);
-  assert.deepEqual(
-    partial.entries.map((e) => e.text),
-    ["later"],
-  );
+});
+
+test("wait returns a batch whole, with a cursor that skips nothing (regression)", async () => {
+  const store = createStore();
+  const pending = store.wait(all(), 1000);
+  for (const text of ["a", "b", "c"]) store.add({ text });
+  const page = await pending;
+  assert.equal(page.entries.length, 3);
+  assert.equal(page.cursor, 3);
+});
+
+test("wait times out with whatever it has", async () => {
+  const store = createStore();
+  store.add({ text: "step 1" });
+  const page = await store.wait(all({ until: "done" }), 30);
+  assert.equal(page.satisfied, false);
+  assert.equal(page.entries.length, 1);
+});
+
+test("wait for until resolves on the terminal entry, not before", async () => {
+  const store = createStore();
+  const pending = store.wait(all({ until: "result=true" }), 1000);
+  for (const text of ["step 1", "step 2", "result=true"]) store.add({ text });
+  const page = await pending;
+  assert.equal(page.satisfied, true);
+  assert.equal(page.entries.length, 3);
+});
+
+test("an aborted wait resolves at once and stops listening", async () => {
+  const store = createStore();
+  const controller = new AbortController();
+  const pending = store.wait(all(), 60_000, controller.signal);
+  controller.abort();
+  assert.equal((await pending).satisfied, false);
 });
 
 test("multiple waiters with different filters are each satisfied", async () => {
@@ -127,9 +185,9 @@ test("multiple waiters with different filters are each satisfied", async () => {
   const errors = store.wait(all({ level_min: "error" }), 1000);
   const api = store.wait(all({ source: "api" }), 1000);
   store.add({ text: "hello", level: "info", source: "api" });
-  assert.equal((await api)[0].text, "hello");
+  assert.equal((await api).entries[0].text, "hello");
   store.add({ text: "fail", level: "error", source: "web" });
-  assert.equal((await errors)[0].text, "fail");
+  assert.equal((await errors).entries[0].text, "fail");
 });
 
 test("subscribe receives entries and clears until unsubscribed", () => {
@@ -153,4 +211,35 @@ test("safeStringify handles cycles, bigints and errors", () => {
   obj.self = obj;
   assert.equal(safeStringify(obj), '{"n":"1","self":"[Circular]"}');
   assert.match(safeStringify(new Error("bad")), /"message":"bad"/);
+  const shared = { x: 1 };
+  assert.equal(safeStringify({ a: shared, b: shared }), '{"a":{"x":1},"b":{"x":1}}');
+  assert.equal(safeStringify(undefined), "undefined");
+});
+
+test("paging back leaves a cursor that skips nothing", () => {
+  const store = createStore();
+  for (let i = 1; i <= 20; i++) store.add({ text: `m${i}` });
+  const older = store.read(all({ before: 11, limit: 5 }));
+  assert.equal(older.entries.at(-1).seq, 10);
+  assert.equal(older.cursor, 10);
+});
+
+test("a pattern that would hang the process ends the read, a wait and a watch", async () => {
+  const store = createStore();
+  const slow = all({ include: "error.*timeout" });
+  const waiting = store.wait({ ...slow, after: 0 }, 60_000);
+  const startedAt = Date.now();
+  store.add({ text: "error ".repeat(200_000) });
+  await assert.rejects(waiting, /patterns took too long/);
+  assert.throws(() => store.read(slow), /patterns took too long/);
+  assert.ok(Date.now() - startedAt < 8000);
+  assert.equal(store.read(all({ source: "api", include: "error.*timeout" })).entries.length, 0);
+});
+
+test("a full buffer takes new entries quickly", () => {
+  const store = createStore();
+  const startedAt = Date.now();
+  for (let i = 0; i < 200_000; i++) store.add({ text: "x" });
+  assert.ok(Date.now() - startedAt < 3000);
+  assert.equal(store.size, 10_000);
 });

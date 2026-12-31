@@ -1,7 +1,18 @@
-import { matches } from "./filter.js";
+import { isDeadlineError, withDeadline } from "./deadline.js";
+import { endsRead, FilterError, judge, matches } from "./filter.js";
 import { normalizeLevel } from "./levels.js";
+import { errorMessage, safeStringify } from "./util.js";
 
 export const DEFAULT_CAPACITY = 10000;
+const MAX_SOURCE_CHARS = 80;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: this is what removes them
+const CONTROL_OR_SPACE = /[\s\x00-\x1f\x7f-\x9f]+/g;
+/** Capacity counts entries, and one entry can be megabytes. This bounds what they add up to. */
+const MAX_BUFFER_CHARS = 64 * 1024 * 1024;
+const MAX_META_DEPTH = 100;
+const READ_MS = 2000;
+
+/** @typedef {import("./filter.js").Filter} Filter */
 
 /**
  * @typedef {object} Entry
@@ -17,129 +28,167 @@ export const DEFAULT_CAPACITY = 10000;
  * @typedef {object} EntryInput raw fields as sent by any client; everything is optional and untrusted
  * @property {unknown} [level]
  * @property {unknown} [text]
- * @property {unknown} [message]
  * @property {unknown} [source]
  * @property {unknown} [ts]
  * @property {unknown} [meta]
+ */
+
+/**
+ * @typedef {object} Page the result of one read
+ * @property {Entry[]} entries newest `limit` matches, oldest first
+ * @property {number} cursor pass as `after` to continue exactly where this read stopped
+ * @property {number} omitted older matches left out by `limit`
+ * @property {number} evicted entries after the caller's cursor that the full buffer had already dropped
+ * @property {number} searched buffered entries between `after` and `before`
+ * @property {boolean} stale the caller's `after` was past the cursor and was ignored
+ * @property {boolean} satisfied an entry matched, or with `until`, the terminal entry was reached
  */
 
 /** @typedef {ReturnType<typeof createStore>} Store */
 /** @typedef {(event: "entry" | "clear", payload: any) => void} Subscriber */
 
 /**
- * In-memory ring buffer of log entries with a monotonic cursor, filtered
- * queries, one-shot long-poll waiters and streaming subscribers.
- *
- * Entries are `{seq, ts, level, source, text, meta?}`. `seq` keeps counting
- * across `clear()` so a stale cursor can never re-read a recycled number.
+ * In-memory ring buffer of log entries with a monotonic cursor, filtered reads,
+ * long-poll waits and streaming subscribers. `seq` keeps counting across
+ * `clear()` so a stale cursor can never re-read a recycled number.
  */
 export function createStore({ capacity = DEFAULT_CAPACITY } = {}) {
   /** @type {Entry[]} */
   let entries = [];
+  /** Characters held by each entry, index for index. @type {number[]} */
+  let sizes = [];
+  let totalSize = 0;
   let seq = 0;
-  /** One-shot callbacks from in-flight `wait()` calls. @type {Set<() => void>} */
-  const waiters = new Set();
-  /** Persistent listeners, e.g. the SSE feed. @type {Set<Subscriber>} */
+  let evictedThrough = 0;
+  /** @type {Set<Subscriber>} */
   const subscribers = new Set();
 
   /**
-   * Normalizes and appends a record. Non-string messages are JSON encoded.
+   * Normalizes and appends a record. Non-string text is JSON encoded.
    * @param {EntryInput} [input]
    * @returns {Entry} the stored entry.
    */
-  function add({ level, text, message, source, ts, meta } = {}) {
-    const raw = text ?? message ?? "";
+  function add({ level, text = "", source, ts, meta } = {}) {
     /** @type {Entry} */
     const entry = {
       seq: ++seq,
       ts: toIsoTimestamp(ts),
       level: normalizeLevel(level),
-      source: typeof source === "string" && source !== "" ? source : undefined,
-      text: typeof raw === "string" ? raw : safeStringify(raw),
+      source: toSource(source),
+      text: typeof text === "string" ? text : safeStringify(text),
     };
-    if (meta && typeof meta === "object" && Object.keys(meta).length > 0) {
-      entry.meta = /** @type {Record<string, unknown>} */ (meta);
-    }
+    const { fields, size } = checkMeta(meta);
+    if (fields) entry.meta = fields;
 
     entries.push(entry);
-    if (entries.length > capacity) {
-      entries.splice(0, entries.length - capacity);
-    }
-
+    sizes.push(entry.text.length + size);
+    totalSize += entry.text.length + size;
+    evict();
     for (const notify of subscribers) notify("entry", entry);
-    // Snapshot and clear BEFORE waking. A waiter whose filter this entry does
-    // not match re-registers itself during the wake and must survive into the
-    // next round; clearing afterwards would silently drop it.
-    const pending = Array.from(waiters);
-    waiters.clear();
-    for (const wake of pending) wake();
     return entry;
   }
 
-  /**
-   * Newest `limit` entries after the cursor that pass the filter, oldest first.
-   * Walks backwards so a huge buffer with a narrow filter stays cheap.
-   * @param {import('./filter.js').Filter} filter
-   * @returns {Entry[]}
-   */
-  function query(filter) {
-    /** @type {Entry[]} */
-    const out = [];
-    for (let i = entries.length - 1; i >= 0 && out.length < filter.limit; i--) {
-      const entry = entries[i];
-      if (entry.seq <= filter.after) break;
-      if (matches(entry, filter)) out.push(entry);
+  /** Drops the oldest entries until the buffer fits, always keeping the newest one. */
+  function evict() {
+    while (entries.length > 1 && (entries.length > capacity || totalSize > MAX_BUFFER_CHARS)) {
+      // `shift` is constant time here; `splice` moves the whole buffer for every new entry.
+      evictedThrough = /** @type {Entry} */ (entries.shift()).seq;
+      totalSize -= /** @type {number} */ (sizes.shift());
     }
-    return out.reverse();
   }
 
   /**
-   * Resolves once `ready(matches)` holds, or with whatever matched once
-   * `timeoutMs` elapses. Re-checks on every arrival because an arrival may
-   * not match. The default readiness is "at least one match".
-   * @param {import('./filter.js').Filter} filter
-   * @param {number} timeoutMs
-   * @param {(matches: Entry[]) => boolean} [ready]
-   * @returns {Promise<{entries: Entry[], satisfied: boolean}>}
+   * Entries that pass the filter, and the cursor to continue from. Both come
+   * from one synchronous pass, so nothing can land between them and be skipped.
+   * @param {Filter} filter
+   * @returns {Page}
    */
-  function waitFor(filter, timeoutMs, ready = (matches) => matches.length > 0) {
-    return new Promise((resolve) => {
-      const deadline = Date.now() + timeoutMs;
-      const attempt = () => {
-        const found = query(filter);
-        if (ready(found)) return resolve({ entries: found, satisfied: true });
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) return resolve({ entries: found, satisfied: false });
-        const timer = setTimeout(() => {
-          waiters.delete(wake);
-          resolve({ entries: query(filter), satisfied: false });
-        }, remaining);
-        const wake = () => {
-          clearTimeout(timer);
-          attempt();
-        };
-        waiters.add(wake);
+  function read(filter) {
+    try {
+      return withDeadline(READ_MS, () => scan(filter));
+    } catch (err) {
+      if (!isDeadlineError(err)) throw err;
+      throw new FilterError(
+        "the patterns took too long on these logs. Avoid joining words with .* and narrow the read with source, level_min or after.",
+      );
+    }
+  }
+
+  /** @param {Filter} filter @returns {Page} */
+  function scan(filter) {
+    /** @type {Entry[]} */
+    const found = [];
+    // Paging back must not move the cursor past entries this read never looked at.
+    let cursor = Math.min(seq, filter.before - 1);
+    let searched = 0;
+    let ended = false;
+    // Seqs are contiguous, so the first entry after the cursor is an index away.
+    const start = entries.length > 0 ? Math.max(0, filter.after - entries[0].seq + 1) : 0;
+    for (let i = start; i < entries.length && !ended; i++) {
+      const entry = entries[i];
+      if (entry.seq >= filter.before) break;
+      searched++;
+      if (!matches(entry, filter)) continue;
+      found.push(entry);
+      if (endsRead(entry, filter)) {
+        cursor = entry.seq;
+        ended = true;
+      }
+    }
+    const omitted = Math.max(0, found.length - filter.limit);
+    return {
+      entries: found.slice(omitted),
+      cursor,
+      omitted,
+      evicted: Math.max(0, evictedThrough - filter.after),
+      searched,
+      stale: filter.stale,
+      satisfied: filter.until ? ended : found.length > 0,
+    };
+  }
+
+  /**
+   * Reads as soon as something matches (with `until`, once the terminal entry
+   * arrives), or whatever there is when `timeoutMs` elapses or `signal` aborts.
+   * @param {Filter} filter
+   * @param {number} timeoutMs
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<Page>}
+   */
+  function wait(filter, timeoutMs, signal) {
+    const page = read(filter);
+    if (page.satisfied || timeoutMs <= 0 || signal?.aborted) return Promise.resolve(page);
+    return new Promise((resolve, reject) => {
+      const finish = () => {
+        unsubscribe();
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        // Entries sent as one batch are added in one synchronous loop. Reading
+        // after it returns the batch whole.
+        queueMicrotask(() => {
+          try {
+            resolve(read(filter));
+          } catch (err) {
+            reject(err);
+          }
+        });
       };
-      attempt();
+      const unsubscribe = subscribe((event, entry) => {
+        if (event !== "entry") return;
+        const { matched, ended } = judge(entry, filter);
+        if (filter.until ? ended : matched) finish();
+      });
+      const timer = setTimeout(finish, timeoutMs);
+      signal?.addEventListener("abort", finish);
     });
-  }
-
-  /**
-   * Resolves with matches as soon as any exist, or with `[]` once `timeoutMs`
-   * elapses.
-   * @param {import('./filter.js').Filter} filter
-   * @param {number} timeoutMs
-   * @returns {Promise<Entry[]>}
-   */
-  async function wait(filter, timeoutMs) {
-    const { entries: found, satisfied } = await waitFor(filter, timeoutMs);
-    return satisfied ? found : [];
   }
 
   /** Discards buffered entries. The cursor is preserved. */
   function clear() {
     const cleared = entries.length;
     entries = [];
+    sizes = [];
+    totalSize = 0;
     for (const notify of subscribers) notify("clear", { cursor: seq });
     return { cursor: seq, cleared };
   }
@@ -152,9 +201,8 @@ export function createStore({ capacity = DEFAULT_CAPACITY } = {}) {
 
   return {
     add,
-    query,
+    read,
     wait,
-    waitFor,
     clear,
     subscribe,
     get cursor() {
@@ -163,28 +211,61 @@ export function createStore({ capacity = DEFAULT_CAPACITY } = {}) {
     get size() {
       return entries.length;
     },
+    /** Sequence number of the oldest entry held, or of the next one when empty. */
+    get oldest() {
+      return entries[0]?.seq ?? seq + 1;
+    },
   };
 }
 
-/** @param {unknown} ts @returns {string} */
-function toIsoTimestamp(ts) {
-  if (ts !== undefined && ts !== null && ts !== "") {
-    const date = new Date(/** @type {string | number | Date} */ (ts));
-    if (!Number.isNaN(date.getTime())) return date.toISOString();
-  }
-  return new Date().toISOString();
+/** One short line: a source is printed in front of the text, so a line break in it could forge an entry. */
+/** @param {unknown} source @returns {string | undefined} */
+function toSource(source) {
+  if (typeof source !== "string") return undefined;
+  return source.replace(CONTROL_OR_SPACE, " ").trim().slice(0, MAX_SOURCE_CHARS) || undefined;
 }
 
-/** JSON.stringify that survives cycles, bigints and errors. @param {unknown} value @returns {string} */
-export function safeStringify(value) {
-  const seen = new WeakSet();
-  return JSON.stringify(value, (_key, item) => {
-    if (typeof item === "bigint") return item.toString();
-    if (item instanceof Error) return { name: item.name, message: item.message, stack: item.stack };
-    if (item && typeof item === "object") {
-      if (seen.has(item)) return "[Circular]";
-      seen.add(item);
-    }
-    return item;
-  });
+/**
+ * Metadata, checked once here so no reader can trip over it later: JSON nested
+ * thousands of levels deep parses, but throws every time it is serialized.
+ * @param {unknown} meta
+ * @returns {{fields?: Record<string, unknown>, size: number}}
+ */
+function checkMeta(meta) {
+  if (!meta || typeof meta !== "object" || Object.keys(meta).length === 0) return { size: 0 };
+  try {
+    if (isDeeperThan(meta, MAX_META_DEPTH)) throw new Error("nested too deeply");
+    const { length } = JSON.stringify(meta);
+    return { fields: /** @type {Record<string, unknown>} */ (meta), size: length };
+  } catch (err) {
+    return { fields: { unreadable: errorMessage(err) }, size: 0 };
+  }
+}
+
+/** @param {unknown} value @param {number} levels @returns {boolean} */
+function isDeeperThan(value, levels) {
+  if (value === null || typeof value !== "object") return false;
+  return levels === 0 || Object.values(value).some((child) => isDeeperThan(child, levels - 1));
+}
+
+/**
+ * ISO timestamp from a date string or an epoch number. Loggers disagree on the
+ * epoch unit (Python and zap write seconds, pino milliseconds, others
+ * nanoseconds), so the magnitude decides.
+ * @param {unknown} ts
+ * @returns {string}
+ */
+function toIsoTimestamp(ts) {
+  if ((typeof ts !== "string" && typeof ts !== "number") || ts === "") {
+    return new Date().toISOString();
+  }
+  // Python's asctime puts a comma before the milliseconds.
+  let value = typeof ts === "string" ? ts.replace(/(:\d\d),(\d{3})/, "$1.$2") : ts;
+  const epoch = Number(value);
+  if (epoch > 0) {
+    value = epoch < 1e11 ? epoch * 1000 : epoch;
+    while (value >= 1e14) value /= 1000;
+  }
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? new Date().toISOString() : date.toISOString();
 }

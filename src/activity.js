@@ -1,4 +1,6 @@
 export const DEFAULT_ACTIVITY_CAPACITY = 200;
+/** Deliveries can be megabytes each, so counting them is not enough. */
+const MAX_TRANSCRIPT_CHARS = 8 * 1024 * 1024;
 
 /**
  * @typedef {object} ActivityDelivery
@@ -9,12 +11,31 @@ export const DEFAULT_ACTIVITY_CAPACITY = 200;
  * @property {string} tool
  * @property {Record<string, unknown>} args
  * @property {string} text
+ * @property {SeqRange[]} seqs the entries in `text`
  * @property {boolean} error
  */
+
+/** @typedef {[first: number, last: number]} SeqRange */
 
 /** @typedef {"stream" | "wait" | "viewer"} ActivityConnectionKind */
 /** @typedef {(event: "presence" | "delivery" | "clear", payload: any) => void} ActivitySubscriber */
 /** @typedef {ReturnType<typeof createActivity>} Activity */
+
+/**
+ * The entries of one read, with neighbors joined into ranges.
+ * @param {import("./store.js").Entry[]} entries
+ * @returns {SeqRange[]}
+ */
+export function seqRanges(entries) {
+  /** @type {SeqRange[]} */
+  const ranges = [];
+  for (const { seq } of entries) {
+    const last = ranges.at(-1);
+    if (last && last[1] === seq - 1) last[1] = seq;
+    else ranges.push([seq, seq]);
+  }
+  return ranges;
+}
 
 /**
  * Tracks active observers and a bounded, in-memory transcript of what log
@@ -24,6 +45,7 @@ export const DEFAULT_ACTIVITY_CAPACITY = 200;
 export function createActivity({ capacity = DEFAULT_ACTIVITY_CAPACITY } = {}) {
   /** @type {ActivityDelivery[]} */
   let deliveries = [];
+  let totalChars = 0;
   let deliveryId = 0;
   let clientId = 0;
   const counts = { stream: 0, wait: 0, viewer: 0 };
@@ -67,7 +89,13 @@ export function createActivity({ capacity = DEFAULT_ACTIVITY_CAPACITY } = {}) {
       ...input,
     };
     deliveries.push(delivery);
-    if (deliveries.length > capacity) deliveries.splice(0, deliveries.length - capacity);
+    totalChars += delivery.text.length;
+    while (
+      deliveries.length > 1 &&
+      (deliveries.length > capacity || totalChars > MAX_TRANSCRIPT_CHARS)
+    ) {
+      totalChars -= /** @type {ActivityDelivery} */ (deliveries.shift()).text.length;
+    }
     publish("delivery", delivery);
     return delivery;
   }
@@ -75,6 +103,7 @@ export function createActivity({ capacity = DEFAULT_ACTIVITY_CAPACITY } = {}) {
   function clear() {
     const cleared = deliveries.length;
     deliveries = [];
+    totalChars = 0;
     publish("clear", { cleared });
     return { cleared };
   }

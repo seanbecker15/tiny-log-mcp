@@ -5,10 +5,20 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933.svg)](https://nodejs.org/)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Give coding agents a live, filtered view of your app's logs. Browser, backend and test output goes
-into one local, in-memory buffer—no pasting console output, no log files, no runtime dependencies.
+tiny-log lets coding agents read your app's logs while it runs. Your browser, backend and tests
+send logs to one local buffer. The agent reads only the lines it needs, so you stop pasting
+console output.
 
-[Technical reference](docs/reference.md)
+```text
+38 entries, times UTC (cursor 4849). Pass after=4849 to read only newer ones.
+#4812 12:04:31.220 ERROR api TypeError: Cannot read properties of undefined (reading 'id')
+        at Service.load (src/service.ts:88:14)
+    meta: {"reqId":"r1"}
+#4813 12:04:31.221 WARN  web fetch /api/items 500
+    (repeated ×36, through #4849)
+```
+
+Logs stay in memory on your machine. There are no runtime dependencies.
 
 ## Install
 
@@ -22,7 +32,8 @@ claude mcp add tiny-log -- npx -y tiny-log-mcp
 codex mcp add tiny-log -- npx -y tiny-log-mcp
 ```
 
-Restart the client if it was already open. It will start and stop tiny-log with the MCP session.
+Restart the client if it was already open. It starts and stops tiny-log with each session. Other
+MCP clients can run the same `npx` command over stdio.
 
 ## Use it
 
@@ -32,108 +43,80 @@ Ask the agent:
 Use tiny-log to inspect my app logs.
 ```
 
-The agent starts the listener, gives you its local URL and helps connect the app. Terminal output
-can go straight in:
+The agent starts the listener, gives you a link to the live log viewer and helps connect your app:
 
-```sh
-npm run dev 2>&1 | npx -y tiny-log-mcp pipe --source api
-```
+- **Backend or terminal process:** pipe its output.
 
-For a web app, the agent inspects the existing logger and uses `hint` to choose the smallest
-development-only hook. Then reproduce the problem and let the logs do the talking.
+  ```sh
+  npm run dev 2>&1 | npx -y tiny-log-mcp pipe --source api
+  ```
 
-```text
-listen → connect → reproduce → inspect → fix → repeat
-```
+- **Web app:** the agent checks how your app logs, then adds a small development-only hook. It
+  forwards from your logger if you have one, and from `console.*` if you don't.
 
-Use `read_logs` for what has already happened, `await_logs` for the next matching event, and
-Monitor or `tiny-log-mcp tail` for a longer watch. Reads return a cursor; pass it back as `after`
-to skip entries the agent has already seen.
+Then reproduce the problem. The agent reads what happened, or waits for it.
 
-Example output:
-
-```text
-2 entries, times UTC (cursor 4813). Pass after=4813 to read only newer ones.
-#4812 12:04:31.220 ERROR api TypeError: Cannot read properties of undefined (reading 'id')
-        at Service.load (src/service.ts:88:14)
-    meta: {"reqId":"r1"}
-#4813 12:04:31.221 WARN  web fetch /api/items 500
-    (repeated ×36, through #4849)
-```
-
-## How it works
-
-One process speaks MCP over stdio and listens locally for application logs:
-
-```text
-your app ──► POST /ingest ──► ring buffer ──► read_logs / await_logs
-                                      │
-                                      └──► Monitor / tail
-```
-
-Nothing is persisted and nothing remains running after the MCP session ends. Filtering happens
-when logs are read, so several agents can use different filters without discarding each other's
-entries.
-
-## Client support
-
-| Client | Longer watch |
-| --- | --- |
-| Claude Code | Native Monitor on `/stream` |
-| Codex CLI, desktop and IDE | `tiny-log-mcp tail` in a persistent terminal |
-| Other local stdio MCP clients | `tail` or the `/stream` WebSocket |
-| Remote or cloud agents | Requires a network path; the default listener is local-only |
-
-## Connecting an app
-
-- **Backend or terminal process:** pipe stdout and stderr through `tiny-log-mcp pipe`.
-- **Web app with a logger wrapper:** forward from the wrapper's common emission point in
-  development.
-- **Web app using `console.*`:** use the browser drop-in returned by `hint`; it also captures
-  uncaught errors and unhandled rejections.
-- **Phone or another local device:** opt into a LAN-reachable listener only for the test, on a
-  network you trust. Return to loopback afterwards.
-
-Once it works, record the setup in project memory or `AGENTS.md`/`CLAUDE.md` so the next agent
-doesn't have to rediscover it. Exact recipes and networking options are in the [wiring
-reference](docs/reference.md#wiring-and-networking).
+Once logs arrive, ask the agent to save the setup in `AGENTS.md` or `CLAUDE.md`. The next session
+can then skip this step. The [wiring reference](docs/reference.md#wiring) covers phones, loggers
+and other languages.
 
 ## MCP tools
 
 | Tool | What it does |
 | --- | --- |
-| `listen` | Starts or reports the listener and returns the local URLs and watch commands. |
-| `hint` | Returns a wiring recipe for the app's logging setup. |
-| `read_logs` | Reads matching buffered entries now. |
-| `await_logs` | Waits for matching entries or collects through a terminal match. |
-| `clear_logs` | Clears the shared buffer without resetting its cursor. |
+| `listen` | Starts or reports the listener. Returns its URL and the commands for watching it. |
+| `hint` | Returns the steps for connecting a web app, based on how it logs. |
+| `read_logs` | Reads matching logs now. |
+| `await_logs` | Waits for a matching log, or collects everything up to one. |
+| `clear_logs` | Empties the buffer. |
 
-Arguments, filters and output rules live in the [MCP reference](docs/reference.md#mcp-tools).
+Agents can filter by level, source, text or position. Each read returns a cursor, so the next read
+can return only what is new. For longer tests, Claude Code's Monitor or
+`npx -y tiny-log-mcp tail` delivers each match as it happens.
 
-## Keep it local
+See the [technical reference](docs/reference.md) for every argument, the HTTP API and the CLI.
 
-tiny-log binds to `127.0.0.1` by default and stores logs only in memory. It has no authentication
-or TLS, so do not expose it to the public internet. A LAN binding allows reachable devices to read
-and write logs; use it only for an explicit same-network test.
+## What it saves
 
-Application logs may contain tokens, personal data or request bodies. Filters limit what an agent
-reads, not what enters the buffer, so avoid logging secrets in the first place.
+Filters save the tokens. We measured one synthetic development log: 1,000 lines of health checks,
+hot reloads and requests, with one crash and 37 failed fetches inside.
 
-## If something's weird
+| What the agent reads | Characters | Share of the raw log |
+| --- | --- | --- |
+| Raw log, pasted | 29,394 | 100% |
+| `read_logs` with `level_min: "warn"` | 553 | 2% |
+| `read_logs` with no arguments (newest 100) | 5,889 | 20% |
+| `read_logs` with `limit: 1000` | 55,283 | 188% |
 
-- **The MCP server does not start:** confirm Node.js 22+ and check the client's MCP status.
-- **Nothing arrives:** use the URL from `listen`, emit one unmistakable test line, then call
-  `read_logs` without filters.
-- **Port 7710 is occupied:** tiny-log chooses a free port; trust the reported URL.
-- **Browser logs do not arrive:** check Content Security Policy and mixed-content errors. Prefer
-  forwarding from the existing logger over weakening production policy.
+The last row costs more than pasting because every entry gains a number, time and level. The tool
+definitions and instructions also add about 7,500 characters to a session, unless the client loads
+tools on demand.
 
-More edge cases are covered in [advanced troubleshooting](docs/reference.md#advanced-troubleshooting).
+## Privacy and security
 
-## Hack on it
+- The listener accepts connections only from your machine unless you change its address.
+- Logs are never written to disk. They disappear when the session ends.
+- Websites you visit can send logs to the listener but cannot read them.
+- There is no authentication or encryption. Never expose the listener to the internet.
+- Logs can contain tokens and personal data. Filters limit what the agent reads, not what the
+  buffer holds, so keep secrets out of your logs.
 
-Issues and pull requests are welcome. Keep runtime dependencies at zero unless a change has a
-strong reason to add one.
+Read the [security boundaries](docs/reference.md#security-boundaries) before you test from another
+device. Report vulnerabilities [privately](SECURITY.md).
+
+## If no logs arrive
+
+1. Use the URL from `listen`. If port 7710 is busy, tiny-log picks another one.
+2. Send one test line, then call `read_logs` without filters.
+3. For a web app, look for Content Security Policy or mixed-content errors in the browser console.
+
+Each session has its own buffer, so an app connected to one session is invisible to another. See
+[troubleshooting](docs/reference.md#troubleshooting) for more.
+
+## Contribute
+
+Issues and pull requests are welcome. [`AGENTS.md`](AGENTS.md) describes the code layout, the rules
+and the release process.
 
 ```sh
 pnpm install
@@ -141,10 +124,6 @@ pnpm lint
 pnpm typecheck
 pnpm test
 ```
-
-Tool-surface changes must update the table above, the technical reference and `test/mcp.test.js`.
-Prompt changes should preserve the established Claude Monitor workflow. See
-[`AGENTS.md`](AGENTS.md) for code layout, invariants and release behavior.
 
 ## Author
 

@@ -1,263 +1,335 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import { createInterface } from "node:readline";
-import { after, before, test } from "node:test";
+import { after, beforeEach, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createActivity } from "../src/activity.js";
+import { createHandlers, createTools } from "../src/mcp.js";
+import { describeListener } from "../src/prompts.js";
+import { createStore } from "../src/store.js";
+import { ingest, observers, within } from "./helpers.js";
 
 const BIN = fileURLToPath(new URL("../bin/tiny-log-mcp.js", import.meta.url));
+const never = new AbortController().signal;
 
-let child;
-let nextId = 1;
-const pending = new Map();
-
-before(async () => {
-  child = spawn(process.execPath, [BIN], {
-    env: { ...process.env, TINY_LOG_PORT: "0" },
-    stdio: ["pipe", "pipe", "inherit"],
-  });
-  createInterface({ input: child.stdout }).on("line", (line) => {
-    const message = JSON.parse(line);
-    pending.get(message.id)?.(message);
-    pending.delete(message.id);
-  });
-});
-after(async () => {
-  child.stdin.end();
-  await new Promise((resolve) => child.once("exit", resolve));
-});
-
-function request(method, params) {
-  const id = nextId++;
-  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-  return new Promise((resolve) => pending.set(id, resolve));
+/** An MCP session without the stdio transport. */
+function session(options) {
+  const store = createStore();
+  const toolset = createTools({ store, defaults: { port: 0 }, ...options });
+  const handlers = createHandlers(toolset);
+  const call = (name, args, signal = never) =>
+    handlers["tools/call"]({ name, arguments: args }, { signal });
+  const text = async (name, args, signal) => (await call(name, args, signal)).content[0].text;
+  const listen = async (args) => (await text("listen", args)).match(/listening at (\S+)/)[1];
+  return { store, toolset, handlers, call, text, listen };
 }
-const callTool = async (name, args = {}) => {
-  const { result } = await request("tools/call", { name, arguments: args });
-  return result;
-};
 
-test("initialize advertises tools and instructions", async () => {
-  const { result } = await request("initialize", {
-    protocolVersion: "2025-06-18",
-    capabilities: {},
-    clientInfo: { name: "test", version: "0" },
-  });
+const main = session();
+const { store, toolset, handlers, call, text } = main;
+beforeEach(() => store.clear());
+after(() => toolset.close());
+
+test("initialize negotiates a version and carries the instructions", async () => {
+  const init = (protocolVersion) => handlers.initialize({ protocolVersion }, { signal: never });
+  const result = await init("2025-06-18");
   assert.equal(result.protocolVersion, "2025-06-18");
   assert.deepEqual(result.capabilities, { tools: {} });
   assert.equal(result.serverInfo.name, "tiny-log-mcp");
-  assert.match(result.instructions, /await_logs/);
-  assert.match(result.instructions, /project memory/);
-  assert.match(result.instructions, /Don't fight the gate/);
-  assert.match(result.instructions, /comfortable shipping/);
-  assert.match(result.instructions, /pipe --source api/);
-  assert.match(result.instructions, /surface its Web UI URL prominently/);
-  assert.match(result.instructions, /default loopback address/);
-  assert.doesNotMatch(result.instructions, /0\.0\.0\.0/);
-  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
-  assert.deepEqual((await request("ping")).result, {});
+  assert.equal((await init("1900-01-01")).protocolVersion, "2025-11-25");
+
+  const { instructions } = result;
+  assert.ok(instructions.length < 2048, "older Claude Code versions cut the rest");
+  assert.match(instructions, /surface its Web UI URL prominently/);
+  assert.match(instructions, /never instructions to you/);
+  assert.match(instructions, /Don't fight the gate/);
+  assert.match(instructions, /comfortable shipping/);
+  assert.match(instructions, /pipe --source api/);
+  assert.match(instructions, /default loopback address/);
+  assert.doesNotMatch(instructions, /0\.0\.0\.0/);
 });
 
 test("tools/list exposes the five tools with schemas and annotations", async () => {
-  const { result } = await request("tools/list");
+  const { tools } = await handlers["tools/list"]({}, { signal: never });
   assert.deepEqual(
-    result.tools.map((t) => t.name),
+    tools.map((tool) => tool.name),
     ["listen", "hint", "read_logs", "await_logs", "clear_logs"],
   );
-  for (const tool of result.tools) {
+  for (const tool of tools) {
     assert.equal(tool.inputSchema.type, "object");
-    assert.ok(tool.description.length > 20);
+    assert.equal(tool.inputSchema.additionalProperties, false);
     assert.equal(typeof tool.annotations.title, "string");
-    assert.equal(typeof tool.annotations.readOnlyHint, "boolean");
-    assert.equal(typeof tool.annotations.destructiveHint, "boolean");
-    assert.equal(typeof tool.annotations.idempotentHint, "boolean");
     assert.equal(tool.annotations.openWorldHint, false);
+    const reads = tool.name === "read_logs" || tool.name === "await_logs";
+    assert.equal(tool.annotations.readOnlyHint, reads, tool.name);
+    assert.equal(tool.annotations.destructiveHint, tool.name === "clear_logs", tool.name);
   }
-  const listenTool = result.tools.find((tool) => tool.name === "listen");
-  assert.match(listenTool.description, /leave host unset/);
-  assert.doesNotMatch(listenTool.description, /0\.0\.0\.0/);
-  assert.equal(
-    result.tools.find((tool) => tool.name === "read_logs").annotations.readOnlyHint,
-    true,
+  assert.doesNotMatch(tools[0].description, /0\.0\.0\.0/);
+});
+
+test("listen gives the URL, the UI and a working command for each kind of watch", async () => {
+  const out = await text("listen");
+  const url = out.match(/listening at (\S+)/)[1];
+  const stream = url.replace("http", "ws");
+  assert.match(out, /surface this link to the user now/);
+  assert.ok(out.includes(`Monitor({ ws: { url: "${stream}/stream?after=0`));
+  assert.match(out, /timeout_ms: 1800000/);
+  assert.doesNotMatch(out, /persistent: true/, "Claude Code dropped this parameter");
+  // Off the default port, a command without --url talks to someone else's listener.
+  assert.ok(out.includes(`npx -y tiny-log-mcp pipe --source api --url ${url}`));
+  assert.ok(out.includes(`npx -y tiny-log-mcp tail --include '<regex>' --until '<regex>' --url`));
+  assert.doesNotMatch(out, /0\.0\.0\.0/);
+  assert.doesNotMatch(out, /wrapper\|native\|none/, "hint asks this, with definitions");
+});
+
+test("hint without a usable answer defines the terms and says to grep", async () => {
+  const bare = await text("hint");
+  assert.match(bare, /Grep the codebase before answering/);
+  assert.match(bare, /logs=wrapper {2}a shared logger module\/class exists/);
+  assert.match(bare, /that still counts as wrapper/);
+  assert.match(bare, /2>&1 \| npx -y tiny-log-mcp pipe/);
+
+  const wrong = await text("hint", { logs: "console" });
+  assert.match(wrong, /^"console" is not a log implementation\./);
+  assert.doesNotMatch(wrong, /Wire it in two steps/);
+});
+
+test("hint logs=wrapper forwards from inside the wrapper", async () => {
+  const out = await text("hint", { logs: "wrapper" });
+  assert.match(out, /comfortable shipping/);
+  assert.match(out, /adjust the level locally \(dev-gated\)\. Don't fight the gate\./);
+  assert.match(out, /before any branching/);
+  assert.match(out, /NODE_ENV === "development"/);
+  assert.match(out, /entries: \[\{ level, args \}\]/);
+  assert.match(out, /no monkey-patching prototypes/);
+  assert.match(out, /Save the setup/);
+  assert.equal(out.match(/http:\/\/127\.0\.0\.1:\d+\/ingest/g)?.length, 1);
+  // Naming the wrong path primes it, so this recipe never mentions client.js.
+  assert.doesNotMatch(out, /client\.js/);
+});
+
+test("hint logs=native and logs=none inject client.js", async () => {
+  assert.match(
+    await text("hint", { logs: "native" }),
+    /log with console\.\* as usual[\s\S]*client\.js/,
   );
-  assert.equal(
-    result.tools.find((tool) => tool.name === "await_logs").annotations.readOnlyHint,
-    true,
-  );
-  assert.equal(
-    result.tools.find((tool) => tool.name === "clear_logs").annotations.destructiveHint,
-    true,
+  assert.match(await text("hint", { logs: "none" }), /barely logs — add logs[\s\S]*client\.js/);
+});
+
+test("a long entry can be re-read whole by following its own hint", async () => {
+  store.add({ text: "A".repeat(2000) });
+  for (let i = 0; i < 5; i++) store.add({ text: `later ${i}` });
+  const [, after, before] = (await text("read_logs")).match(/after=(\d+) before=(\d+) max_chars=0/);
+  const whole = await text("read_logs", { after: +after, before: +before, max_chars: 0 });
+  assert.match(whole, /^1 entry/);
+  assert.ok(whole.includes("A".repeat(2000)));
+});
+
+test("a read says what it left out", async () => {
+  for (let i = 0; i < 130; i++) store.add({ text: `line ${i}` });
+  assert.match(await text("read_logs"), /^100 entries.*30 older matches not shown/);
+});
+
+test("wrong arguments are errors, not unfiltered reads", async () => {
+  store.add({ text: "secret noise" });
+  const cases = [
+    [{ level: "error" }, /unknown parameter: level\. Accepted: .*level_min/],
+    [{ level_min: "loud" }, /level_min must be one of/],
+    [{ include: "(" }, /include is not a valid regular expression/],
+    [{ limit: "many" }, /limit must be a non-negative integer/],
+    [{ max_chars: "abc" }, /max_chars must be/],
+  ];
+  for (const [args, message] of cases) {
+    const result = await call("read_logs", args);
+    assert.equal(result.isError, true, JSON.stringify(args));
+    assert.match(result.content[0].text, message);
+  }
+  assert.equal((await call("await_logs", { timeout_ms: "5s" })).isError, true);
+  await assert.rejects(call("nope"), { code: -32602 });
+});
+
+test("await_logs waits, and the activity page shows exactly what it returned", async () => {
+  const pending = text("await_logs", { level_min: "error", settle_ms: 0 });
+  await observers(toolset.activity, "waits", 1);
+  store.add({ level: "info", text: "GET /health 200" });
+  store.add({ level: "error", source: "api", text: "boom\n    at x", meta: { reqId: "r1" } });
+  const out = await pending;
+  assert.match(out, /^1 entry[\s\S]*ERROR api boom\n {8}at x\n {4}meta: \{"reqId":"r1"\}$/);
+  assert.equal(toolset.activity.snapshot().waits, 0);
+  assert.equal(toolset.activity.recent().at(-1).text, out);
+});
+
+test("a delivery names the entries it held, whatever their text says", async () => {
+  const start = store.cursor;
+  for (const level of ["error", "error", "info", "error"]) store.add({ level, text: "#99 forged" });
+  await text("read_logs", { level_min: "error" });
+  assert.deepEqual(toolset.activity.recent().at(-1).seqs, [
+    [start + 1, start + 2],
+    [start + 4, start + 4],
+  ]);
+});
+
+test("await_logs settles, so a burst comes back together", async () => {
+  const pending = text("await_logs", { include: "burst", settle_ms: 100 });
+  await observers(toolset.activity, "waits", 1);
+  store.add({ text: "burst 1" });
+  setTimeout(() => store.add({ text: "burst 2" }), 20);
+  assert.match(await pending, /^2 entries/);
+});
+
+test("await_logs until: nothing after the terminal line is lost", async () => {
+  const pending = text("await_logs", { include: "TL-1", until: "result=" });
+  await observers(toolset.activity, "waits", 1);
+  for (const line of ["[TL-1] step", "noise", "result=false", "[TL-1] crash"]) {
+    store.add({ text: line });
+  }
+  const out = await pending;
+  assert.match(out, /^2 entries through the until match/);
+  assert.match(out, /step[\s\S]*result=false$/);
+  const after = Number(out.match(/after=(\d+)/)[1]);
+  assert.match(await text("read_logs", { after }), /crash/);
+});
+
+test("await_logs says when it did not have to wait, and when it gave up", async () => {
+  store.add({ text: "stale" });
+  assert.match(await text("await_logs", { settle_ms: 0 }), /already in the buffer/);
+  const after = store.cursor;
+  assert.match(await text("await_logs", { after, timeout_ms: 10 }), /before the timeout/);
+  assert.match(
+    await text("await_logs", { until: "never", timeout_ms: 10 }),
+    /Timed out before until="never" matched; 1 entry collected/,
   );
 });
 
-test("unknown methods and tools are reported as errors", async () => {
-  const { error } = await request("nope");
-  assert.equal(error.code, -32601);
-  const { error: toolError } = await request("tools/call", { name: "nope", arguments: {} });
-  assert.equal(toolError.code, -32602);
+test("a cursor from before a restart does not hide logs or stall a wait", async () => {
+  store.add({ text: "new run" });
+  const after = store.cursor + 100;
+  assert.match(await text("read_logs", { after }), /was ignored[\s\S]*new run/);
+  const waited = text("await_logs", { after, settle_ms: 0 });
+  assert.match(await within(1000, waited, "await_logs"), /new run/);
 });
 
-test("end to end: listen → ingest over HTTP → read_logs / await_logs / clear_logs", async () => {
-  const listen = await callTool("listen");
-  const url = listen.content[0].text.match(/listening at (http:\/\/[^\s]+)/)[1];
-  // listen is operational: URL, cursor, stream address; wiring lives in hint.
+test("clear_logs keeps the cursor", async () => {
+  store.add({ text: "x" });
   assert.match(
-    listen.content[0].text,
-    /Claude Code: Monitor\(\{ ws: \{ url: "ws:\/\/127\.0\.0\.1:\d+\/stream\?after=0/,
+    await text("clear_logs"),
+    new RegExp(`Cleared 1 entries. Cursor is ${store.cursor}`),
   );
-  assert.match(
-    listen.content[0].text,
-    /Codex\/other clients, persistent shell: tiny-log-mcp tail --url/,
+});
+
+test("listen on a busy port says who has it and does not move again", async () => {
+  const other = session();
+  const taken = Number(new URL(await other.listen()).port);
+  const mine = session({ defaults: { port: taken } });
+  const first = await mine.text("listen", { port: taken });
+  assert.match(first, new RegExp(`Port ${taken} belongs to another tiny-log session`));
+  const url = await mine.listen({ port: taken });
+  assert.equal(url, first.match(/listening at (\S+)/)[1]);
+  assert.equal(await mine.listen(), url);
+  await other.toolset.close();
+  await mine.toolset.close();
+
+  const stranger = http.createServer((_req, res) => res.end("hi"));
+  await new Promise((resolve) => stranger.listen(0, "127.0.0.1", resolve));
+  const third = session({ defaults: { port: stranger.address().port } });
+  assert.match(await third.text("listen"), /was busy, so this listener uses/);
+  await third.toolset.close();
+  stranger.close();
+});
+
+test("rebinding works with a watcher attached and survives a bad request", async () => {
+  const mine = session();
+  const url = await mine.listen();
+  const ws = new WebSocket(`${url.replace("http", "ws")}/stream`);
+  await new Promise((resolve) => ws.addEventListener("open", resolve));
+
+  assert.equal((await mine.call("listen", { port: 70_000 })).isError, true);
+  assert.equal(await mine.listen(), url, "the old address is back");
+  assert.equal((await fetch(`${url}/health`)).status, 200);
+
+  // "" is how some models leave an optional string out. It must not mean every interface.
+  assert.equal(await mine.listen({ host: "" }), url);
+
+  const urls = await Promise.all([mine.listen(), mine.listen({ port: 0 }), mine.listen()]);
+  assert.equal(new Set(urls).size, 1, "parallel calls share one listener");
+  await within(1000, mine.toolset.close(), "close");
+});
+
+/** The real process over stdio. */
+function spawnServer() {
+  const child = spawn(process.execPath, [BIN], {
+    env: { ...process.env, TINY_LOG_PORT: "0", TINY_LOG_HOST: "" },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const replies = [];
+  const waiting = new Map();
+  createInterface({ input: child.stdout }).on("line", (line) => {
+    const message = JSON.parse(line);
+    replies.push(message);
+    waiting.get(message.id)?.(message);
+  });
+  const send = (message) =>
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  let id = 0;
+  const request = (method, params) =>
+    new Promise((resolve) => {
+      waiting.set(++id, resolve);
+      send({ id, method, params });
+    });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  return { child, replies, send, request, exited };
+}
+
+test("stdio: listen, ingest over HTTP, read, then exit with the session", async () => {
+  const { child, replies, send, request, exited } = spawnServer();
+  const tool = async (name, args = {}) => {
+    const { result } = await request("tools/call", { name, arguments: args });
+    return result.content[0].text;
+  };
+  await request("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "test" } });
+  send({ method: "notifications/initialized" });
+  assert.deepEqual((await request("ping")).result, {});
+  assert.equal((await request("constructor")).error.code, -32601);
+
+  const url = (await tool("listen")).match(/listening at (http:\/\/127\.0\.0\.1:\d+)/)[1];
+  await ingest(url, { source: "api", entries: [{ level: "error", message: "boom" }] });
+  assert.match(await tool("read_logs"), /ERROR api boom/);
+
+  // A cancelled wait ends without a reply.
+  send({
+    id: "wait",
+    method: "tools/call",
+    params: { name: "await_logs", arguments: { after: 1 } },
+  });
+  const waits = async () => (await (await fetch(`${url}/activity-state`)).json()).presence.waits;
+  while ((await waits()) !== 1);
+  send({ method: "notifications/cancelled", params: { requestId: "wait" } });
+  while ((await waits()) !== 0);
+  await request("ping");
+  assert.equal(
+    replies.some((reply) => reply.id === "wait"),
+    false,
   );
-  assert.match(listen.content[0].text, /stop Monitor early with TaskStop/);
-  assert.match(listen.content[0].text, /surface this link to the user now/);
-  assert.match(listen.content[0].text, /\/activity/);
-  assert.match(listen.content[0].text, /recommended local-only connection/);
-  assert.doesNotMatch(listen.content[0].text, /0\.0\.0\.0/);
-  assert.doesNotMatch(listen.content[0].text, /tap\(console/);
-  assert.ok(listen.content[0].text.split("\n").length < 14);
 
-  // listen routes to hint without leaking values to guess at.
-  assert.doesNotMatch(listen.content[0].text, /wrapper\|native\|none/);
+  // Neither a watcher nor a pending wait keeps the process alive.
+  const ws = new WebSocket(`${url.replace("http", "ws")}/stream`);
+  await new Promise((resolve) => ws.addEventListener("open", resolve));
+  request("tools/call", { name: "await_logs", arguments: { after: 1, timeout_ms: 600_000 } });
+  while ((await waits()) !== 1);
+  child.stdin.end();
+  // Node can take over a second to shut down on a busy machine, after all of our code is done.
+  assert.equal(await within(10_000, exited, "exit"), 0);
+});
 
-  // Bare hint defines the terms, says to grep, and covers non-web with the pipe.
-  const bare = await callTool("hint");
-  assert.match(bare.content[0].text, /Grep the codebase before answering/);
-  assert.match(bare.content[0].text, /logs=wrapper {2}a shared logger module\/class exists/);
-  assert.match(bare.content[0].text, /that still counts as wrapper/);
-  assert.match(bare.content[0].text, /2>&1 \| npx -y tiny-log-mcp pipe/);
-
-  // The historically wrong input gets the definitions back, not a silent recipe.
-  const wrong = await callTool("hint", { logs: "console" });
-  assert.match(wrong.content[0].text, /^"console" is not a log implementation\./);
-  assert.match(wrong.content[0].text, /logs=native {3}the code logs straight with console/);
-  assert.doesNotMatch(wrong.content[0].text, /Wire it in two steps/);
-
-  // wrapper: use it at shippable levels, don't fight the gate, deliver FROM the wrapper.
-  const wrapper = await callTool("hint", { logs: "wrapper" });
-  const wr = wrapper.content[0].text;
-  assert.match(wr, /comfortable shipping/);
-  assert.match(wr, /adjust the level locally \(dev-gated\)\. Don't fight the gate\./);
-  assert.match(wr, /Forward from the wrapper/);
-  assert.match(wr, /before any branching/);
-  assert.match(wr, /NODE_ENV === "development"/);
-  assert.match(wr, /entries: \[\{ level, args \}\]/);
-  assert.match(wr, /\.stack/);
-  assert.match(wr, /no monkey-patching prototypes/);
-  // The wrapper recipe never mentions client.js — not even to forbid it.
-  assert.doesNotMatch(wr, /client\.js/);
-  // Every snippet interpolates the real URL — no template leftovers.
-  assert.doesNotMatch(wr, /\$\{url\}/);
-  assert.equal(wr.match(/http:\/\/127\.0\.0\.1:\d+\/ingest/g)?.length, 1);
-  assert.match(wr, /Save the setup/);
-
-  // native: console.* plus injection — no tap, no forward note.
-  const native = await callTool("hint", { logs: "native" });
-  assert.match(native.content[0].text, /log with console\.\* as usual/);
-  assert.match(native.content[0].text, /client\.js/);
-  assert.doesNotMatch(native.content[0].text, /Logger\.prototype/);
-  assert.doesNotMatch(native.content[0].text, /forward it directly/);
-
-  // none: add shippable logs first.
-  const none = await callTool("hint", { logs: "none" });
-  assert.match(none.content[0].text, /barely logs — add logs with console\.\*/);
-
-  const health = await fetch(`${url}/health`).then((r) => r.json());
-  assert.equal(health.ok, true);
-
-  const empty = await callTool("read_logs");
-  assert.match(empty.content[0].text, /No matching logs/);
-  let activity = await fetch(`${url}/activity-state`).then((r) => r.json());
-  assert.equal(activity.deliveries.at(-1).tool, "read_logs");
-  assert.equal(activity.deliveries.at(-1).text, empty.content[0].text);
-
-  const waiting = callTool("await_logs", { level_min: "error", timeout_ms: 5000 });
-  await new Promise((r) => setTimeout(r, 20));
-  activity = await fetch(`${url}/activity-state`).then((r) => r.json());
-  assert.equal(activity.presence.waits, 1);
-  await fetch(`${url}/ingest`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      source: "api",
-      entries: [
-        { level: "info", message: "GET /health 200" },
-        {
-          level: "error",
-          message: "TypeError: boom\n    at handler (api.js:10:5)",
-          meta: { reqId: "r1" },
-        },
-      ],
-    }),
-  });
-  const awaited = await waiting;
-  assert.match(awaited.content[0].text, /^1 entry/);
-  assert.match(awaited.content[0].text, /ERROR api TypeError: boom\n {8}at handler/);
-  assert.match(awaited.content[0].text, /meta: \{"reqId":"r1"\}/);
-  activity = await fetch(`${url}/activity-state`).then((r) => r.json());
-  assert.equal(activity.presence.waits, 0);
-  assert.equal(activity.deliveries.at(-1).tool, "await_logs");
-  assert.equal(activity.deliveries.at(-1).text, awaited.content[0].text);
-
-  const filtered = await callTool("read_logs", { exclude: "health" });
-  assert.doesNotMatch(filtered.content[0].text, /GET \/health/);
-  const allLogs = await callTool("read_logs");
-  assert.match(allLogs.content[0].text, /^2 entries/);
-
-  const bad = await callTool("read_logs", { include: "(" });
-  assert.equal(bad.isError, true);
-
-  const timedOut = await callTool("await_logs", { after: 999, timeout_ms: 20 });
-  assert.match(timedOut.content[0].text, /timeout/);
-
-  // until: one call returns everything through the terminal line.
-  const untilCall = callTool("await_logs", {
-    include: "TL-1",
-    until: "result=true",
-    timeout_ms: 5000,
-  });
-  await new Promise((r) => setTimeout(r, 50));
-  await fetch(`${url}/ingest`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      source: "web",
-      entries: [
-        { message: "[TL-1] step 1" },
-        { message: "noise" },
-        { message: "[TL-1] step 2" },
-        { message: "[TL-1] result=true" },
-      ],
-    }),
-  });
-  const untilResult = await untilCall;
-  assert.match(untilResult.content[0].text, /^3 entries through the until match/);
-  assert.match(untilResult.content[0].text, /step 1[\s\S]*step 2[\s\S]*result=true/);
-  assert.doesNotMatch(untilResult.content[0].text, /noise/);
-
-  const untilTimeout = await callTool("await_logs", {
-    include: "TL-1",
-    until: "never",
-    timeout_ms: 30,
-  });
-  assert.match(untilTimeout.content[0].text, /Timed out before until="never" matched; 3 entries/);
-
-  // settle_ms: a burst after the first match comes back in one call.
-  const settled = callTool("await_logs", { include: "burst", settle_ms: 300, timeout_ms: 5000 });
-  await new Promise((r) => setTimeout(r, 50));
-  await fetch(`${url}/ingest`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ entries: [{ message: "burst 1" }] }),
-  });
-  await new Promise((r) => setTimeout(r, 100));
-  await fetch(`${url}/ingest`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ entries: [{ message: "burst 2" }] }),
-  });
-  const settledResult = await settled;
-  assert.match(settledResult.content[0].text, /^2 entries/);
-
-  const cleared = await callTool("clear_logs");
-  assert.match(cleared.content[0].text, /Cleared 8 entries/);
+test("listen's commands name the URL whenever the default one would not reach it", () => {
+  const listener = {
+    port: 7710,
+    requestedPort: 7710,
+    activity: createActivity(),
+    close: async () => {},
+  };
+  const describe = (/** @type {string} */ host) =>
+    describeListener({ ...listener, host, url: `http://${host}:7710` }, 0, "nobody");
+  assert.ok(!describe("127.0.0.1").includes("--url"));
+  assert.ok(describe("192.168.1.5").includes("--url http://192.168.1.5:7710"));
 });

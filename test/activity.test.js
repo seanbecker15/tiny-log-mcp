@@ -18,6 +18,7 @@ test("activity tracks connections and keeps a bounded delivery transcript", () =
     tool: "await_logs",
     args: { include: "signal" },
     text: "first",
+    seqs: [],
     error: false,
   });
   activity.deliver({
@@ -26,6 +27,7 @@ test("activity tracks connections and keeps a bounded delivery transcript", () =
     tool: "monitor",
     args: {},
     text: "second",
+    seqs: [],
     error: false,
   });
   activity.deliver({
@@ -34,6 +36,7 @@ test("activity tracks connections and keeps a bounded delivery transcript", () =
     tool: "read_logs",
     args: {},
     text: "third",
+    seqs: [],
     error: false,
   });
   assert.deepEqual(
@@ -53,4 +56,20 @@ test("activity tracks connections and keeps a bounded delivery transcript", () =
     true,
   );
   assert.equal(events.at(-1)[0], "clear");
+});
+
+test("the transcript is bounded by size, not only by count", () => {
+  const activity = createActivity();
+  const text = "x".repeat(3 * 1024 * 1024);
+  const delivery = {
+    channel: "mcp",
+    client: "a",
+    tool: "read_logs",
+    args: {},
+    text,
+    seqs: [],
+    error: false,
+  };
+  for (let i = 0; i < 5; i++) activity.deliver(delivery);
+  assert.equal(activity.recent().length, 2);
 });

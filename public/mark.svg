@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" color="#a5714a" stroke-width="2.6">
+  <title>tiny-log</title>
+  <g id="log" fill="none" stroke="currentColor" stroke-linecap="round">
+    <ellipse cx="14" cy="24" rx="10" ry="14" />
+    <ellipse cx="13.5" cy="24.5" rx="5" ry="7.5" />
+    <path d="M14 10h24c4 0 8 6 8 14s-4 14-8 14H14M13 24.5v.5M29 18h7M31 25h9M28 31h6" />
+  </g>
+</svg>

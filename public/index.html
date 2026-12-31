@@ -1,38 +1,53 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="logs-page">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>tiny-log-mcp</title>
+    <title>Logs · tiny-log</title>
+    <link rel="icon" href="/mark.svg" />
     <link rel="stylesheet" href="/index.css" />
   </head>
   <body>
     <header>
-      <strong>tiny-log-mcp</strong>
-      <input
-        id="filter"
-        type="search"
-        placeholder="filter logs (regex)"
-        autocomplete="off"
-        aria-label="Filter logs with a regular expression"
-        aria-keyshortcuts="/"
-      />
-      <select id="level" aria-label="Minimum log level">
-        <option value="trace">trace+</option>
-        <option value="debug">debug+</option>
-        <option value="info">info+</option>
-        <option value="warn">warn+</option>
-        <option value="error">error+</option>
-      </select>
-      <label class="follow"><input id="follow" type="checkbox" checked /> follow</label>
-      <button id="clear" type="button" aria-label="Clear logs">clear</button>
-      <span id="status" aria-live="polite"></span>
+      <svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><use href="/mark.svg#log" /></svg>
+      <span id="connection" role="status"></span>
+      <nav>
+        <a href="/" aria-current="page">Logs</a>
+        <a id="presence" href="/activity">Agents</a>
+      </nav>
+      <search class="filter">
+        <button id="source" type="button" title="Show every source" hidden></button>
+        <label for="filter" aria-hidden="true">/</label>
+        <input id="filter" type="search" placeholder="filter" autocomplete="off" autocapitalize="off" spellcheck="false" title="Regular expression, any case. Press / to start." aria-label="Filter with a regular expression" aria-describedby="matches" aria-keyshortcuts="/" />
+        <output id="matches" for="filter"></output>
+      </search>
+      <fieldset id="levels" class="levels">
+        <legend>Minimum level</legend>
+        <label title="Trace and above">T<input type="radio" name="level" aria-label="Trace" checked /></label>
+        <label title="Debug and above">D<input type="radio" name="level" aria-label="Debug" /></label>
+        <label title="Info and above">I<input type="radio" name="level" aria-label="Info" /></label>
+        <label title="Warnings and above" class="warn">W<input type="radio" name="level" aria-label="Warning" /></label>
+        <label title="Errors and above" class="error">E<input type="radio" name="level" aria-label="Error" /></label>
+        <label title="Fatal only" class="error">F<input type="radio" name="level" aria-label="Fatal" /></label>
+      </fieldset>
+      <button id="clear" type="button" aria-label="Clear logs, for agents too" title="Clear logs" data-confirm="Clear for agents too">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 9h6.8l.6-9M6.6 7v4M9.4 7v4" /></svg>
+        <span></span>
+      </button>
     </header>
-    <ol id="log"></ol>
-    <a id="presence" class="presence" href="/activity" aria-label="Open agent activity">
-      <span class="presence-dot" aria-hidden="true"></span>
-      <span id="presence-label">0 monitors</span>
-    </a>
-    <script src="/index.js"></script>
+    <button id="newest" type="button" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v11M3.5 9 8 13.5 12.5 9" /></svg>
+    </button>
+    <main>
+      <ol id="log"></ol>
+      <section id="empty" class="empty">
+        <svg class="mark" viewBox="0 0 48 48" aria-hidden="true"><use href="/mark.svg#log" /></svg>
+        <p>Waiting for logs</p>
+        <code id="command"></code>
+      </section>
+      <button id="show-all" type="button" hidden>Show all</button>
+    </main>
+    <div id="core" aria-hidden="true"><canvas></canvas><i hidden></i></div>
+    <script type="module" src="/index.js"></script>
   </body>
 </html>
