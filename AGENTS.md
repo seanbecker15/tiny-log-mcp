@@ -21,13 +21,15 @@ Ephemeral local log collector + MCP server. Zero runtime dependencies, Node ≥ 
 - A release is a version-only commit named `X.Y.Z` and a signed `vX.Y.Z` tag. The tag,
   `package.json` and both versions in `server.json` must match exactly. `pnpm version` does not
   update `server.json`, so change both files, commit, then tag.
-- **Pushing a `v*` tag publishes to npm.** `.github/workflows/release.yml` is triggered by the tag,
-  verifies it against `package.json` and `server.json`, repeats lint/typecheck/test, publishes through
-  npm trusted publishing (OIDC, with provenance) and creates the GitHub release. It then installs
-  the version from npm, tests it with `.github/smoke.js` and lists it in the MCP Registry. Each step
-  is its own job with only the permission it needs, and a failed run can be re-run. Do not run
-  `npm publish` or `mcp-publisher publish` manually and do not describe either as a separate action
-  after a release tag is pushed.
+- **Pushing a `v*` tag starts a release, and a maintainer finishes it.** `.github/workflows/release.yml`
+  is triggered by the tag, verifies it against `package.json` and `server.json`, repeats
+  lint/typecheck/test and stages the version on npm through trusted publishing (OIDC). Nobody can
+  install it until a maintainer approves it with 2FA, under Staged Packages on npmjs.com or with
+  `npm stage approve`. The workflow then installs the version from npm, tests it with
+  `.github/smoke.js`, creates the GitHub release and lists it in the MCP Registry.
+- After pushing a tag, tell the maintainer which version waits for approval. Never approve it
+  yourself, and never run `npm publish` or `mcp-publisher publish`. The workflow waits an hour; after
+  that, approve and then re-run only the failed jobs, because a version can be staged only once.
 - A plain branch push does not publish. A release push should use `git push --follow-tags` (or push
   `main` and the intended tag explicitly), then monitor the Release workflow to completion and
   verify the npm version, GitHub release and registry listing. Report a failed or partial release

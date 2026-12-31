@@ -1,8 +1,9 @@
 name: Release
 
-# Publishes to npm via trusted publishing (OIDC) when a version tag is pushed, then
-# lists the version in the MCP Registry once the package npm serves has been tested.
-# No npm token is stored anywhere; npmjs.com trusts this workflow file by name.
+# Stages a version on npm via trusted publishing (OIDC) when a version tag is pushed.
+# A maintainer approves it there with 2FA, so nothing on GitHub can publish alone.
+# Once npm serves the version, it is tested, released on GitHub and listed in the
+# MCP Registry. No npm token is stored anywhere; npmjs.com trusts this file by name.
 # Each job holds only the permission it needs: dev dependencies run in `check`,
 # which can neither publish nor write to the repository.
 
@@ -51,18 +52,16 @@ jobs:
         with:
           cache: false # code that ran in CI could have written to it
 
-      # npm (>= 11.5.1, bundled with Node 24) exchanges the OIDC token for a
-      # short-lived publish credential; provenance is attached automatically.
-      # A re-run after a later failure finds the version published and moves on.
-      - run: |
-          if [ -n "$(npm view "tiny-log-mcp@${GITHUB_REF_NAME#v}" version 2>/dev/null)" ]; then
-            echo "already published"
-          else
-            npm publish --access public
-          fi
+      # npm (>= 11.15, bundled with Node 24) exchanges the OIDC token for a
+      # short-lived credential that npmjs.com allows to stage, not to publish.
+      # A version can be staged once: after a later failure, re-run only the failed jobs.
+      - name: Stage on npm
+        run: |
+          npm stage publish --access public
+          echo "Approve ${GITHUB_REF_NAME} under Staged Packages on npmjs.com. The jobs after this one wait an hour for it, then need a re-run." >> "${GITHUB_STEP_SUMMARY}"
 
   release:
-    needs: publish
+    needs: smoke
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the GitHub release
@@ -78,13 +77,13 @@ jobs:
   smoke:
     needs: publish
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
 
-      # npm can take a few minutes to serve a version it accepted.
+      # Waits for the approval, and then for npm, which can take minutes to serve it.
       - name: Install from npm
         run: |
           mkdir "${RUNNER_TEMP}/app" && cd "${RUNNER_TEMP}/app"
